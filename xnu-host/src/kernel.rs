@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fs, io::Read, path::Path, time::Duration};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use object::{
     LittleEndian,
     macho::{MH_FILESET, MachHeader64, N_SECT, N_TYPE},
@@ -298,11 +298,69 @@ fn load_image(
     Ok(())
 }
 
-fn boot_device_tree(seed: [u8; 256]) -> Result<DeviceTree> {
+struct RootSelection {
+    root_uuid: String,
+    boot_uuid: String,
+}
+
+impl RootSelection {
+    fn parse(config: &str) -> Result<Self> {
+        let mut root_uuid = None;
+        let mut boot_uuid = None;
+        for line in config
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            let (name, value) = line
+                .split_once('=')
+                .context("expected a UUID assignment in disk config")?;
+            let slot = match name {
+                "ROOT_UUID" => &mut root_uuid,
+                "BOOT_UUID" => &mut boot_uuid,
+                _ => anyhow::bail!("unknown disk config key {name:?}"),
+            };
+            ensure!(slot.is_none(), "duplicate {name} in disk config");
+            ensure!(
+                value.len() == 36
+                    && value.bytes().enumerate().all(|(i, b)| {
+                        if [8, 13, 18, 23].contains(&i) {
+                            b == b'-'
+                        } else {
+                            b.is_ascii_hexdigit()
+                        }
+                    }),
+                "invalid {name} in disk config"
+            );
+            *slot = Some(value.to_ascii_uppercase());
+        }
+        Ok(Self {
+            root_uuid: root_uuid.context("missing ROOT_UUID in disk config")?,
+            boot_uuid: boot_uuid.context("missing BOOT_UUID in disk config")?,
+        })
+    }
+}
+
+fn boot_device_tree(seed: [u8; 256], root: Option<&RootSelection>) -> Result<DeviceTree> {
     let mut tree = DeviceTree {
         root: Node::named("device-tree")?,
     };
     tree.ensure_child("/", "chosen")?;
+    if let Some(root) = root {
+        let matching = format!(
+            "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict><key>UUID</key><string>{}</string></dict></dict>",
+            root.root_uuid
+        );
+        for (name, value) in [
+            ("root-matching", matching.as_str()),
+            ("boot-uuid", root.boot_uuid.as_str()),
+            ("apfs-preboot-uuid", root.boot_uuid.as_str()),
+        ] {
+            let mut bytes = value.as_bytes().to_vec();
+            bytes.push(0);
+            tree.set_property("/chosen", name, bytes)?;
+        }
+    }
     tree.ensure_child("/chosen", "memory-map")?;
     tree.set_property("/chosen", "dram-base", RAM_BASE.to_le_bytes().to_vec())?;
     tree.set_property(
@@ -349,7 +407,7 @@ fn boot_device_tree(seed: [u8; 256]) -> Result<DeviceTree> {
 #[cfg(test)]
 #[test]
 fn boot_adt_describes_one_linux64_performance_core() {
-    let tree = DeviceTree::parse(&boot_device_tree([0; 256]).unwrap().serialize()).unwrap();
+    let tree = DeviceTree::parse(&boot_device_tree([0; 256], None).unwrap().serialize()).unwrap();
     let cpus = tree.node("/cpus").unwrap();
     assert_eq!(cpus.children.len(), 1);
     let cpu = cpus.child("cpu0").unwrap();
@@ -371,7 +429,7 @@ fn boot_adt_describes_one_linux64_performance_core() {
 #[test]
 fn boot_adt_passes_dram_and_seed() {
     let seed = std::array::from_fn(|i| i as u8);
-    let tree = DeviceTree::parse(&boot_device_tree(seed).unwrap().serialize()).unwrap();
+    let tree = DeviceTree::parse(&boot_device_tree(seed, None).unwrap().serialize()).unwrap();
     let chosen = tree.node("/chosen").unwrap();
     assert_eq!(
         chosen.property("dram-base").unwrap().as_u64(),
@@ -387,8 +445,32 @@ fn boot_adt_passes_dram_and_seed() {
 
 #[cfg(test)]
 #[test]
+fn boot_adt_matches_the_root_uuid_and_passes_the_boot_uuid() -> Result<()> {
+    let root = RootSelection::parse(
+        "ROOT_UUID=00000000-1234-5678-9abc-def012345678\nBOOT_UUID=01234567-89ab-cdef-0000-123456789abc\n",
+    )?;
+    let tree = DeviceTree::parse(&boot_device_tree([0; 256], Some(&root))?.serialize())?;
+    assert_eq!(
+        tree.property("/chosen", "root-matching").unwrap().as_str(),
+        Some(
+            "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict><key>UUID</key><string>00000000-1234-5678-9ABC-DEF012345678</string></dict></dict>"
+        )
+    );
+    for name in ["boot-uuid", "apfs-preboot-uuid"] {
+        assert_eq!(
+            tree.property("/chosen", name).unwrap().as_str(),
+            Some("01234567-89AB-CDEF-0000-123456789ABC")
+        );
+    }
+    assert!(RootSelection::parse("ROOT_UUID=$(command)").is_err());
+    assert!(RootSelection::parse("ROOT_UUID=00000000-1234-5678-9abc-def012345678").is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn boot_adt_passes_a_blank_nvram_bank() {
-    let tree = DeviceTree::parse(&boot_device_tree([0; 256]).unwrap().serialize()).unwrap();
+    let tree = DeviceTree::parse(&boot_device_tree([0; 256], None).unwrap().serialize()).unwrap();
     assert!(tree.node("/options").is_some());
     let chosen = tree.node("/chosen").unwrap();
     for (property, value) in [
@@ -403,12 +485,18 @@ fn boot_adt_passes_a_blank_nvram_bank() {
     assert!(proxy.iter().all(|byte| *byte == 0));
 }
 
-fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> Result<(u64, u64)> {
+fn boot_arguments(
+    host: &mut PosixHost,
+    image: &KernelCollection,
+    load: u64,
+    root: Option<&RootSelection>,
+    extra_args: &str,
+) -> Result<(u64, u64)> {
     let args = (load + image.image_bytes()).next_multiple_of(PAGE);
     let adt = args + PAGE;
     let mut seed = [0; 256];
     fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
-    let tree = boot_device_tree(seed)?.serialize();
+    let tree = boot_device_tree(seed, root)?.serialize();
     let stack = (adt + tree.len() as u64).next_multiple_of(PAGE) + PAGE;
     let args_bytes = boot_args::encode(&BootArgs {
         revision: boot_args::REVISION,
@@ -421,7 +509,7 @@ fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> 
         machine_type: 0,
         device_tree: image.vm_base + (adt - load),
         device_tree_length: tree.len().try_into()?,
-        command_line: "-v -noprogress".into(),
+        command_line: format!("-v -noprogress {extra_args}").trim_end().into(),
         boot_flags: 0,
         mem_size_actual: RAM_BYTES as u64,
     })?;
@@ -447,7 +535,7 @@ fn boot_arguments_disable_progress_for_headless_video() -> Result<()> {
         vm_end: RAM_BASE + PAGE,
     };
     let mut host = PosixHost::new(RAM_BASE, 8 * PAGE as usize)?;
-    let (address, stack) = boot_arguments(&mut host, &image, RAM_BASE)?;
+    let (address, stack) = boot_arguments(&mut host, &image, RAM_BASE, None, "rd=disk0s1")?;
     let mut bytes = [0; boot_args::BYTES];
     assert!(host.read_ram(address, &mut bytes));
     let args = boot_args::decode(&bytes)?;
@@ -457,6 +545,7 @@ fn boot_arguments_disable_progress_for_headless_video() -> Result<()> {
             .any(|arg| arg == "-noprogress")
     );
     assert_eq!(args.video, Video::default());
+    assert_eq!(args.command_line, "-v -noprogress rd=disk0s1");
     assert_eq!(
         stack,
         (args.device_tree + u64::from(args.device_tree_length)).next_multiple_of(PAGE) + PAGE
@@ -488,6 +577,8 @@ fn known_pcs(image: &KernelCollection, bytes: &[u8], load: u64, wanted: u32) -> 
 pub struct BootOptions<'a> {
     pub disk: Option<&'a Path>,
     pub disk_rw: bool,
+    pub disk_config: Option<&'a Path>,
+    pub boot_args: &'a str,
 }
 
 pub fn run(
@@ -500,6 +591,14 @@ pub fn run(
     let disk = options
         .disk
         .map(|path| Disk::open(path, options.disk_rw))
+        .transpose()?;
+    let root = options
+        .disk_config
+        .map(|path| {
+            let config = fs::read_to_string(path)
+                .with_context(|| format!("read disk config {}", path.display()))?;
+            RootSelection::parse(&config)
+        })
         .transpose()?;
     let bytes = fs::read(path)?;
     let image = if bytes.get(12..16) == Some(&MH_FILESET.to_le_bytes()) {
@@ -515,7 +614,8 @@ pub fn run(
     let mut host = PosixHost::new(RAM_BASE, RAM_BYTES)?;
     host.disk = disk;
     load_image(&mut host, &image, &bytes, load)?;
-    let (boot_args, sp) = boot_arguments(&mut host, &image, load)?;
+    let (boot_args, sp) =
+        boot_arguments(&mut host, &image, load, root.as_ref(), options.boot_args)?;
     let mut cpu = Cpu::of(chip, entry, Pstate::reset(1));
     let hcr = cpu.read(Register::HCR_EL2) | (1 << HCR_API);
     cpu.registers.set_raw(Register::HCR_EL2, 0, hcr);

@@ -11,6 +11,8 @@ fn main() -> Result<()> {
     let mut seconds = 5;
     let mut disk = None;
     let mut disk_rw = false;
+    let mut disk_config = None;
+    let mut boot_args = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--disk") => {
@@ -18,6 +20,21 @@ fn main() -> Result<()> {
                 disk = Some(PathBuf::from(args.next().context("missing --disk image")?));
             }
             Some("--disk-rw") => disk_rw = true,
+            Some("--disk-config") => {
+                ensure!(disk_config.is_none(), "duplicate --disk-config");
+                disk_config = Some(PathBuf::from(
+                    args.next().context("missing --disk-config path")?,
+                ));
+            }
+            Some("--boot-args") => {
+                ensure!(boot_args.is_none(), "duplicate --boot-args");
+                boot_args = Some(
+                    args.next()
+                        .context("missing --boot-args string")?
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("--boot-args must be UTF-8"))?,
+                );
+            }
             Some("--console-log") => {
                 log = Some(PathBuf::from(
                     args.next().context("missing --console-log path")?,
@@ -47,7 +64,7 @@ fn main() -> Result<()> {
         }
     }
     let kernel = kernel.context(
-        "usage: xnu-host [--disk IMG [--disk-rw]] [--console-log PATH] [--blocks N] [--seconds N] (--synthetic | KERNEL)",
+        "usage: xnu-host [--disk IMG [--disk-rw] [--disk-config PATH]] [--boot-args STRING] [--console-log PATH] [--blocks N] [--seconds N] (--synthetic | KERNEL)",
     )?;
     let blocks = blocks.unwrap_or(100_000);
     ensure!(
@@ -56,8 +73,12 @@ fn main() -> Result<()> {
     );
     ensure!(!disk_rw || disk.is_some(), "--disk-rw requires --disk");
     ensure!(
-        kernel != "--synthetic" || disk.is_none(),
-        "--disk requires a kernel image"
+        disk_config.is_none() || disk.is_some(),
+        "--disk-config requires --disk"
+    );
+    ensure!(
+        kernel != "--synthetic" || (disk.is_none() && boot_args.is_none()),
+        "--disk and --boot-args require a kernel image"
     );
     let mut console = xnu_host::console::Console::open(log, &kernel.to_string_lossy())?;
     let result = if kernel == "--synthetic" {
@@ -70,6 +91,8 @@ fn main() -> Result<()> {
             &BootOptions {
                 disk: disk.as_deref(),
                 disk_rw,
+                disk_config: disk_config.as_deref(),
+                boot_args: boot_args.as_deref().unwrap_or_default(),
             },
             &mut console,
         )

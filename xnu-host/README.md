@@ -45,6 +45,31 @@ breakpoint do stub após `blr`: `998` lê a string NUL do guest por páginas
 Não há HVC nem cast de VA guest para ler argumentos. O protótipo não
 reinicia a CPU automaticamente.
 
+## Disco de boot PureDarwin
+
+Use a imagem GPT/HFS+ e o `pd.conf` gerados pelo
+[`mk-puredarwin-disk.sh` do AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux/blob/449d05544b1f64d4ca3a34b2eadc6b0f964351bc/scripts/mk-puredarwin-disk.sh):
+
+```sh
+bash /caminho/para/mk-puredarwin-disk.sh pd-root.tar.gz pd.img > pd.conf
+cargo +1.99.1 run --locked --release -j2 -- \
+  --disk pd.img --disk-config pd.conf --blocks 80000000 --seconds 240 kc-free.bin
+```
+
+`--disk-config` lê apenas `ROOT_UUID` e `BOOT_UUID` (não executa o
+arquivo). O primeiro seleciona a partição em `/chosen/root-matching`; o
+segundo preenche `boot-uuid` e `apfs-preboot-uuid`, como no script de boot.
+`--boot-args 'rd=disk0s1'`, por exemplo, acrescenta argumentos ao boot
+(`-v -noprogress` continua sendo o padrão); não é necessário escolher
+um número de disco quando o UUID da partição está em `pd.conf`.
+
+Por padrão, `--disk` abre a imagem somente para leitura. Para experimentar
+com a remontagem do root em escrita, faça uma cópia descartável
+(`cp --reflink=auto --sparse=always pd.img pd-run.img`) e execute com
+`--disk pd-run.img --disk-rw`. A ABI de `XnuDisk` tem tamanho (821) e
+leitura/escrita (820), mas não um código separado de flush; o host
+sincroniza cada escrita antes de reportar sucesso.
+
 ## Console para o painel direito do voxl
 
 ```sh
