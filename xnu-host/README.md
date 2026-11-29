@@ -136,7 +136,11 @@ KPRINTF: [processor_init] processor 0 belongs to processor set 0 of type 1
 ```
 
 O host atende à chamada Linux64 822 (`RANDOM`) com `/dev/urandom`,
-limitando a escrita a RAM gravável do guest. Ambas as imagens avançaram
-até a chamada 210 (`KERNEL_TABLES`), ainda não implementada.
+limitando a escrita a RAM gravável do guest. Na chamada 210
+(`KERNEL_TABLES`), copia as entradas válidas da faixa do XNU para a raiz
+TTBR1 do guest, sem alterar TTBR0. Com o nó `/defaults`, as duas imagens
+chegaram a `KPRINTF: kprintf initialized`, passaram pelas sondagens de
+vídeo e interrupções e pararam em `Undefined kernel instruction`
+(PC guest `0xfffffff009fff480`, instrução `0xb8bfc113`).
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.

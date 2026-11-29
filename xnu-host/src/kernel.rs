@@ -163,6 +163,7 @@ fn boot_device_tree(seed: [u8; 256]) -> Result<DeviceTree> {
         (RAM_BYTES as u64).to_le_bytes().to_vec(),
     )?;
     tree.set_property("/chosen", "random-seed", seed.to_vec())?;
+    tree.ensure_child("/", "defaults")?;
     tree.ensure_child("/", "cpus")?;
     tree.ensure_child("/cpus", "cpu0")?;
     let cpu = tree.node_mut("/cpus/cpu0").unwrap();
@@ -220,6 +221,7 @@ fn boot_adt_passes_dram_and_seed() {
         Some(RAM_BYTES as u64)
     );
     assert_eq!(chosen.property("random-seed").unwrap().value, seed);
+    assert!(tree.node("/defaults").is_some());
 }
 
 fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> Result<(u64, u64)> {

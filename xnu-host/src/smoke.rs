@@ -257,6 +257,48 @@ fn ttbr1_unaligned_simd_pair_round_trips() {
 }
 
 #[test]
+fn linux64_kernel_tables_copy_only_kernel_slots_into_guest_ttbr1() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    let index = (VA >> 30) & 511;
+    let table = RAM + 0xb000;
+    let leaf = RAM + 0xc000;
+    assert!(
+        board
+            .host
+            .write_ram(table + 8 * ((VA >> 21) & 511), &(leaf | 3).to_le_bytes())
+    );
+    assert!(board.host.write_ram(
+        leaf + 8 * ((VA >> 12) & 511),
+        &(CODE_PA | AF | RO | 3).to_le_bytes()
+    ));
+    assert!(board.host.write_ram(
+        leaf + 8 * ((DATA >> 12) & 511),
+        &(NEXT_DATA_PA | AF | XN | 3).to_le_bytes()
+    ));
+    assert!(
+        board
+            .host
+            .write_ram(DATA_PA + 8 * index, &(table | 3).to_le_bytes())
+    );
+    assert!(board.host.write_ram(DATA_PA, &(table | 3).to_le_bytes()));
+    assert!(board.host.write_ram(NEXT_DATA_PA, &42u64.to_le_bytes()));
+    board.cpu.pc = KPRINTF_RETURN - 4;
+    board.cpu.state.x[..2].copy_from_slice(&[210, DATA]);
+    let ttbr0 = board.cpu.read(Register::TTBR0_EL1);
+    let stop = Execution::new(100).until_stop(&mut board);
+    assert!(matches!(stop, End::Engine(Stop::Breakpoint(HOOK))));
+    assert_eq!(dispatch(&mut board, HOOK).unwrap(), Call::Returned);
+    assert_eq!(board.cpu.pc, KPRINTF_RETURN);
+    assert_eq!(board.cpu.read(Register::TTBR0_EL1), ttbr0);
+    let mut bytes = [0; 8];
+    assert!(board.read_virtual(DATA, &mut bytes));
+    assert_eq!(u64::from_le_bytes(bytes), 42);
+    assert!(board.read_physical(RAM, &mut bytes));
+    assert_eq!(bytes, [0; 8]);
+}
+
+#[test]
 fn linux64_random_writes_only_to_writable_guest_ram() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);

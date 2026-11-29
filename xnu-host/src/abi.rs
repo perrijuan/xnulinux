@@ -8,6 +8,7 @@ use stela_engine::machine::{
 
 use crate::serial::Board;
 
+const KERNEL_TABLES: u64 = 210;
 const RANDOM: u64 = 822;
 const HALT: u64 = 992;
 const CONSOLE_WRITE: u64 = 996;
@@ -44,6 +45,11 @@ pub(crate) fn dispatch(board: &mut Board, hook: u64) -> Result<Call> {
         "hook entry without a plain BLR caller"
     );
     match id {
+        KERNEL_TABLES => {
+            install_kernel_tables(board, arg)?;
+            resume(board, lr);
+            Ok(Call::Returned)
+        }
         RANDOM => {
             if arg != 0 && arg2 != 0 {
                 let count = usize::try_from(arg2)?;
@@ -112,6 +118,54 @@ fn resume(board: &mut Board, lr: u64) {
     board.cpu.state.x[0] = 0;
     board.cpu.pc = lr;
     board.cpu.pstate.btype = 0;
+}
+
+fn install_kernel_tables(board: &mut Board, source: u64) -> Result<()> {
+    const FIRST: usize = 384;
+    const END: usize = 496;
+    const TABLE_ADDRESS: u64 = 0x0000_ffff_ffff_f000;
+    let controls = board.cpu.controls(board.cpu.regime());
+    ensure!(
+        controls.regime == mmu::Regime::El10
+            && !controls.stage2
+            && controls.sctlr & 1 != 0
+            && (controls.tcr >> 16) & 63 == 25
+            && (controls.tcr >> 30) & 3 == 2,
+        "KERNEL_TABLES requires a 39-bit, 4 KiB TTBR1 with no stage 2"
+    );
+    ensure!(
+        source.is_multiple_of(PAGE),
+        "unaligned KERNEL_TABLES source"
+    );
+    let root = controls.ttbr1 & TABLE_ADDRESS;
+    let mut new = [0; PAGE as usize];
+    read_bytes(board, source, &mut new)?;
+    let mut active = [0; PAGE as usize];
+    ensure!(
+        board.host.read_ram(root, &mut active),
+        "TTBR1 root outside RAM"
+    );
+    for i in FIRST..END {
+        let range = i * 8..(i + 1) * 8;
+        let descriptor = u64::from_le_bytes(new[range.clone()].try_into().unwrap());
+        if descriptor & 1 != 0 {
+            ensure!(
+                descriptor & 3 == 3
+                    && board
+                        .host
+                        .contains(descriptor & TABLE_ADDRESS, PAGE as usize),
+                "invalid KERNEL_TABLES descriptor in slot {i}"
+            );
+            active[range.clone()].copy_from_slice(&new[range]);
+        }
+    }
+    ensure!(
+        board.host.write_ram(root, &active),
+        "TTBR1 root write outside RAM"
+    );
+    board.fetch_permissions_changed();
+    board.host.invalidate_translations();
+    Ok(())
 }
 
 fn writable_spans(board: &mut Board, mut va: u64, mut left: usize) -> Result<Vec<(u64, usize)>> {
