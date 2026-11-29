@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "xnu-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+object = { version = "0.37", default-features = false, features = ["read"] }
+serde_json = "1"
+stela-compiler = { path = "../../stambha/crates/stela-compiler" }
+stela-contracts = { path = "../../stambha/crates/stela-contracts" }
+stela-engine = { path = "../../stambha/crates/stela-engine", features = ["test-support"] }
+stela-loader = { path = "../../stambha/crates/stela-loader" }
