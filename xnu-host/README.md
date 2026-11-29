@@ -8,21 +8,25 @@ declara compatibilidade com o header ABI **3** da árvore xnulinux.
 
 ## Reproduzir no WSL2 `xnubuild`
 
-Abra `wsl -d xnubuild` com Git, Rustup e `build-essential`. Na raiz deste
-checkout, execute (ajuste o caminho do Mach-O, que não acompanha o código):
+Abra `wsl -d xnubuild` com Git, Rustup e `build-essential`. A partir da raiz
+do checkout de xnulinux, clone o Stambha como diretório irmão, sem submódulos.
+Se já tiver o clone em `../stambha`, pule o `git clone` e use o mesmo checkout
+do commit indicado. Ajuste o caminho do Mach-O, que não acompanha o código:
 
 ```sh
+git clone --no-recurse-submodules https://github.com/garvitsurana271/stambha.git ../stambha
+git -C ../stambha checkout --detach cbd87be1764c0d3f4202af067c0bbb5b042fead5
 cd xnu-host
 rustup toolchain install 1.99.1 --profile minimal
-cargo +1.99.1 test -j2 -- --nocapture
-cargo +1.99.1 run -j2 -- --synthetic
-cargo +1.99.1 run -j2 -- ~/re/dc/bin/kernel-k27.macho
+cargo +1.99.1 test --locked -j2
+cargo +1.99.1 run --locked -j2 -- --synthetic
+cargo +1.99.1 run --locked -j2 -- ~/re/dc/bin/kernel-k27.macho
 ```
 
-A dependência Git do Stambha está fixada no commit `cbd87be`. O primeiro
-fetch do Cargo pode baixar submódulos grandes do Stambha; o protótipo não
-usa esses submódulos no build. O teste sintético reserva 2 MiB de RAM guest
-e não precisa de kernel, disco ou dispositivos.
+O Cargo usa as crates de `../../stambha/crates/` sem baixar os submódulos.
+O `Cargo.lock` fixa as versões das dependências de registro, não o commit da
+dependência local; mantenha o Stambha no commit acima. O teste sintético
+reserva 2 MiB de RAM guest e não precisa de kernel, disco ou dispositivos.
 
 ```text
 EL1 high-VA read/write OK
