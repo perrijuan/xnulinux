@@ -184,6 +184,6 @@ autotestes passaram. Durante a atualização do resumo dos kexts, o
 página alocada pelo guest. Como no `xnu.ko`, é o XNU que resolve o
 fault e tenta novamente, sem mudar as proteções dos segmentos ou
 forçar a escrita no host. Com isso, o KC passou pela inicialização de
-rede e chegou a `waitForSystemMapper`.
+rede, pelos autotestes do Skywalk e pela configuração da interface `lo0`.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.

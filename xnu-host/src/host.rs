@@ -18,7 +18,11 @@ const HOST_PAGE_BYTES: usize = 4096;
 
 pub(crate) fn native_target() -> TargetCpu {
     let host = TargetCpu::detect();
-    let mut target = TargetCpu::Baseline;
+    let mut target = if host.supports(TargetCpu::Sse41) {
+        TargetCpu::Sse41
+    } else {
+        TargetCpu::Baseline
+    };
     if host.supports(TargetCpu::Cx16) {
         target = target.with_cx16();
     }

@@ -1,4 +1,4 @@
-use std::{fs, io::Read, path::Path, time::Duration};
+use std::{collections::BTreeMap, fs, io::Read, path::Path, time::Duration};
 
 use anyhow::{Result, anyhow, ensure};
 use object::{
@@ -6,11 +6,12 @@ use object::{
     macho::{MH_FILESET, MachHeader64, N_SECT, N_TYPE},
     read::macho::{MachHeader, Nlist},
 };
+use stela_compiler::GuestState;
 use stela_contracts::{Chip, identity::Identity};
 use stela_engine::machine::{
     Cpu, CpuProfile, Host, Machine, NoDevices, Stop,
     cpu::HCR_API,
-    exception::Pstate,
+    exception::{self, Pstate},
     registers::encodings::{DCZID_EL0, MPIDR_EL1},
     system::Register,
 };
@@ -25,7 +26,7 @@ use crate::{
     console::Console,
     host::{CLOCK, PosixHost, native_target},
     rebase,
-    serial::{End, Execution},
+    serial::{Board, End, Execution},
 };
 
 const RAM_BASE: u64 = 0x8_0000_0000;
@@ -42,6 +43,77 @@ struct ConsoleHook<'a> {
     activate_at: u64,
     slot: u64,
     thread_starts: Option<&'a [u8]>,
+    fault_handler: Option<(u64, u64)>,
+}
+
+pub(crate) struct DeferredFault {
+    state: GuestState,
+    spsr: u64,
+    pc: u64,
+    far: u64,
+    esr: u64,
+}
+
+fn current_stack(board: &Board) -> (u64, u64) {
+    (board.cpu.read(Register::TPIDRRO_EL0), board.cpu.state.sp)
+}
+
+pub(crate) fn prepare_fault(
+    board: &mut Board,
+    vectors: u64,
+    handler: u64,
+    return_pc: u64,
+) -> Option<DeferredFault> {
+    let pc = board.cpu.read(Register::ELR_EL1);
+    let far = board.cpu.read(Register::FAR_EL1);
+    let esr = board.cpu.read(Register::ESR_EL1);
+    let spsr = board.cpu.read(Register::SPSR_EL1);
+    let (el, sp) = exception::spsr_target(spsr).ok()?;
+    let in_kernel = |va| (0xffff_ffe0_0000_0000..0xffff_fffc_0000_0000).contains(&va);
+    if esr >> 26 != 0x25
+        || !matches!(esr & 0x3f, 4..=15)
+        || el != 1
+        || board.cpu.pstate.el != 1
+        || board.cpu.pstate.guarded
+        || board.cpu.read(Register::VBAR_EL1) & !0x7ff != vectors
+        || board.cpu.pc != vectors + if sp { 0x200 } else { 0 }
+        || !in_kernel(pc)
+        || !in_kernel(far)
+    {
+        return None;
+    }
+    let (mut pstate, nzcv) = exception::restore(board.cpu.pstate, spsr, false, board.cpu.mte());
+    pstate.pan = true;
+    pstate.btype = 0;
+    board.cpu.set_pstate(pstate);
+    board.cpu.state.nzcv = nzcv;
+    let fault = DeferredFault {
+        state: board.cpu.state.clone(),
+        spsr,
+        pc,
+        far,
+        esr,
+    };
+    board.cpu.state.x[0] = far;
+    board.cpu.state.x[1] = esr;
+    board.cpu.state.x[30] = return_pc;
+    board.cpu.pc = handler;
+    Some(fault)
+}
+
+pub(crate) fn retry_fault(board: &mut Board, fault: DeferredFault) -> Option<String> {
+    let result = board.cpu.state.x[0];
+    board.cpu.state = fault.state;
+    let (pstate, nzcv) = exception::restore(board.cpu.pstate, fault.spsr, false, board.cpu.mte());
+    board.cpu.set_pstate(pstate);
+    board.cpu.state.nzcv = nzcv;
+    board.cpu.pc = fault.pc;
+    (result != 0).then(|| {
+        format!(
+            "XNU kernel fault unresolved: far={:#x} esr={:#x} kern_return={result:#x}",
+            fault.far, fault.esr
+        )
+    })
 }
 
 fn boot_cpu_profile() -> CpuProfile {
@@ -88,7 +160,7 @@ fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<
         while let Some(cmd) = cmds.next()? {
             if let Some(symtab) = cmd.symtab()? {
                 let symbols = symtab.symbols::<Header, _>(LittleEndian, bytes)?;
-                let mut found = [None; 5];
+                let mut found = [None; 7];
                 for symbol in symbols.iter().filter(|s| s.n_type() & N_TYPE == N_SECT) {
                     let name = symbol
                         .name(LittleEndian, symbols.strings())
@@ -99,6 +171,8 @@ fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<
                         b"_PE_init_platform",
                         b"_arm_init",
                         b"_linux64_slide",
+                        b"_linux64_kernel_fault",
+                        b"_ExceptionVectorsBase",
                     ]
                     .iter()
                     .position(|&wanted| name == wanted)
@@ -109,10 +183,19 @@ fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<
                 return Ok(found);
             }
         }
-        Ok([None; 5])
+        Ok([None; 7])
     })()
     .map_err(|e| anyhow!("read kernel symbols: {e}"))?;
-    let [Some(abi), Some(slot), platform_init, arm_init, slide] = parsed else {
+    let [
+        Some(abi),
+        Some(slot),
+        platform_init,
+        arm_init,
+        slide,
+        kernel_fault,
+        vectors,
+    ] = parsed
+    else {
         return Ok(None);
     };
     let Some(segment) = image.segment_containing(abi) else {
@@ -154,10 +237,26 @@ fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<
                 .is_some_and(|seg| seg.initial_protection & 4 != 0),
         "invalid Linux64 hook symbols"
     );
+    let fault_handler = kernel_fault.zip(vectors).and_then(|(handler, vectors)| {
+        if !vectors.is_multiple_of(0x800) {
+            return None;
+        }
+        let vector = vectors.checked_add(0x200)?;
+        [handler, vectors, vector]
+            .iter()
+            .all(|&pc| {
+                pc.is_multiple_of(4)
+                    && image
+                        .segment_containing(pc)
+                        .is_some_and(|s| s.initial_protection & 4 != 0)
+            })
+            .then_some((handler, vectors))
+    });
     Ok(Some(ConsoleHook {
         activate_at,
         slot,
         thread_starts,
+        fault_handler,
     }))
 }
 
@@ -422,6 +521,9 @@ pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -
     console.state("running", Some(&machine), None)?;
     let mut run = Execution::bounded(budget, timeout);
     let mut installed = false;
+    let mut faults = BTreeMap::new();
+    let mut recovered_faults = 0u64;
+    let mut active_points = vec![0x200, 0x400];
     let stop = loop {
         let end = run.until_stop_with(&mut machine, |board| {
             console.state("running", Some(board), None)
@@ -441,10 +543,50 @@ pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -
                     machine.host.write_ram(pa, &hook.slot.to_le_bytes()),
                     "write Linux64 hook slot"
                 );
-                machine.set_breakpoints(&[0x200, 0x400, hook.slot]);
+                active_points.push(hook.slot);
+                if let Some((_, vectors)) = hook.fault_handler {
+                    active_points.extend([vectors, vectors + 0x200, hook.slot + 4]);
+                }
+                machine.set_breakpoints(&active_points);
                 installed = true;
                 console.host_line(&format!("HOOK abi=5 pc={:#x}", hook.slot))?;
                 continue;
+            }
+            if installed && let Some((handler, vectors)) = hook.fault_handler {
+                let return_pc = hook.slot + 4;
+                if *pc == vectors || *pc == vectors + 0x200 {
+                    if let Some(fault) = prepare_fault(&mut machine, vectors, handler, return_pc) {
+                        let key = current_stack(&machine);
+                        if faults.insert(key, fault).is_some() {
+                            break "nested XNU kernel fault on the same stack".into();
+                        }
+                    } else {
+                        let mut points = active_points.clone();
+                        points.retain(|&point| point != *pc);
+                        machine.set_breakpoints(&points);
+                        let step = machine.run(machine.statistics.blocks + 1);
+                        machine.set_breakpoints(&active_points);
+                        if !matches!(step, Stop::Budget) {
+                            break format!("{step:?}");
+                        }
+                    }
+                    continue;
+                }
+                if *pc == return_pc
+                    && let Some(fault) = faults.remove(&current_stack(&machine))
+                {
+                    let (pc, far, esr) = (fault.pc, fault.far, fault.esr);
+                    if let Some(reason) = retry_fault(&mut machine, fault) {
+                        break reason;
+                    }
+                    if recovered_faults == 0 {
+                        println!(
+                            "first_xnu_kernel_fault_recovered: pc={pc:#x} far={far:#x} esr={esr:#x}"
+                        );
+                    }
+                    recovered_faults += 1;
+                    continue;
+                }
             }
             if installed && *pc == hook.slot {
                 let call = match abi::dispatch(&mut machine, hook.slot) {
@@ -464,6 +606,7 @@ pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -
         break end.to_string();
     };
     println!("serial_data_completions={}", run.completions);
+    println!("xnu_kernel_faults_recovered={recovered_faults}");
     let pc = machine.cpu.pc;
     let pc_as_va = pc
         .checked_sub(load)

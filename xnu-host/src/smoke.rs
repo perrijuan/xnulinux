@@ -188,6 +188,60 @@ fn ttbr1_store_to_readonly_page_is_refused() {
 }
 
 #[test]
+fn ttbr1_guest_fault_handler_can_retry_a_store() {
+    use crate::kernel::{prepare_fault, retry_fault};
+
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(true);
+    let mut run = Execution::new(100);
+    let handler = VA + 0x200;
+    let return_pc = VA + 0x300;
+    let old_pstate = board.cpu.pstate;
+    board.cpu.state.sp = DATA + 0x800;
+    board.cpu.state.nzcv = 0xa000_0000;
+    let table = RAM + 0x2000;
+    let table_va = DATA + 0x1000;
+    assert!(board.host.write_ram(
+        table + ((table_va >> 12) & 511) * 8,
+        &(table | AF | XN | 3).to_le_bytes(),
+    ));
+    board.cpu.state.x[3] = table_va + ((DATA >> 12) & 511) * 8;
+    board.cpu.state.x[4] = DATA_PA | AF | XN | 3;
+    board.cpu.state.x[30] = 0x1234;
+
+    assert!(matches!(
+        run.until_stop(&mut board),
+        End::Engine(Stop::Breakpoint(pc)) if pc == VBAR + 0x200
+    ));
+    assert_eq!(cell(&mut board), 33);
+    let fault = prepare_fault(&mut board, VBAR, handler, return_pc).unwrap();
+    assert_eq!(board.cpu.state.x[0], DATA);
+    assert_eq!(board.cpu.state.x[1], 0x9600_004f);
+    assert!(board.cpu.pstate.pan);
+
+    let words = [0xf900_0064u32, 0xd280_0000, 0xd65f_03c0]; // str x4, [x3]; mov x0, #0; ret
+    let code: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert!(board.host.write_ram(CODE_PA + handler - VA, &code));
+    board.set_breakpoints(&[return_pc]);
+    assert!(matches!(
+        run.until_stop(&mut board),
+        End::Engine(Stop::Breakpoint(pc)) if pc == return_pc
+    ));
+    assert!(retry_fault(&mut board, fault).is_none());
+    assert_eq!(board.cpu.pstate, old_pstate);
+    assert_eq!(board.cpu.state.sp, DATA + 0x800);
+    assert_eq!(board.cpu.state.nzcv, 0xa000_0000);
+    assert_eq!(board.cpu.state.x[30], 0x1234);
+    assert_eq!(board.cpu.pc, VA + 8);
+    board.set_breakpoints(&[VA + 12]);
+    assert!(matches!(
+        run.until_stop(&mut board),
+        End::Engine(Stop::Breakpoint(pc)) if pc == VA + 12
+    ));
+    assert_eq!(cell(&mut board), 34);
+}
+
+#[test]
 fn ttbr1_split_load_and_non_temporal_store() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);
