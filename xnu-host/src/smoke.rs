@@ -321,6 +321,41 @@ fn linux64_kernel_tables_copy_only_kernel_slots_into_guest_ttbr1() {
 }
 
 #[test]
+fn linux64_scheduler_calls_resume_and_honor_idle_deadlines() {
+    use std::time::Duration;
+
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    let pending = DATA + 128;
+    assert!(board.host.write_ram(DATA_PA + 128, &1u32.to_le_bytes()));
+    for (args, expected) in [
+        ([811, 1, 0], Call::Returned),
+        ([811, 0, 0], Call::Returned),
+        ([810, 0, 1], Call::Idle(Duration::ZERO)),
+        ([810, u64::MAX, pending], Call::Idle(Duration::ZERO)),
+        ([810, 250_000, 0], Call::Idle(Duration::from_micros(250))),
+        (
+            [810, u64::MAX, pending + 4],
+            Call::Idle(Duration::from_millis(20)),
+        ),
+        ([812, DATA + 144, 0], Call::Returned),
+    ] {
+        board.cpu.pc = KPRINTF_RETURN - 4;
+        board.cpu.state.x[..3].copy_from_slice(&args);
+        let stop = Execution::new(board.statistics.blocks + 100).until_stop(&mut board);
+        assert!(matches!(stop, End::Engine(Stop::Breakpoint(HOOK))));
+        assert_eq!(dispatch(&mut board, HOOK).unwrap(), expected);
+        assert_eq!(board.cpu.pc, KPRINTF_RETURN);
+        assert_eq!(board.cpu.state.x[0], 0);
+        assert_eq!(board.cpu.pstate.btype, 0);
+    }
+    let mut utc = [0; 16];
+    assert!(board.read_physical(DATA_PA + 144, &mut utc));
+    assert!(u64::from_le_bytes(utc[..8].try_into().unwrap()) > 0);
+    assert!(u64::from_le_bytes(utc[8..].try_into().unwrap()) < 1_000_000_000);
+}
+
+#[test]
 fn linux64_random_writes_only_to_writable_guest_ram() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);

@@ -1,4 +1,9 @@
-use std::{fs::File, io::Read};
+use std::{
+    fs::File,
+    io::Read,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use stela_engine::machine::{
@@ -9,6 +14,9 @@ use stela_engine::machine::{
 use crate::serial::Board;
 
 const KERNEL_TABLES: u64 = 210;
+const IDLE: u64 = 810;
+const PREEMPTED: u64 = 811;
+const WALLCLOCK: u64 = 812;
 const RANDOM: u64 = 822;
 const HALT: u64 = 992;
 const CONSOLE_WRITE: u64 = 996;
@@ -22,6 +30,7 @@ const PAGE: u64 = 4096;
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Call {
     Returned,
+    Idle(Duration),
     Kprintf { line: Vec<u8>, return_pc: u64 },
     ConsoleWrite(Vec<u8>),
     Assert(Vec<u8>),
@@ -50,6 +59,40 @@ pub(crate) fn dispatch(board: &mut Board, hook: u64) -> Result<Call> {
             resume(board, lr);
             Ok(Call::Returned)
         }
+        PREEMPTED => {
+            thread::yield_now();
+            resume(board, lr);
+            Ok(Call::Returned)
+        }
+        IDLE => {
+            let wait = if arg == 0 {
+                thread::yield_now();
+                Duration::ZERO
+            } else {
+                let mut pending = [0; 4];
+                if arg2 != 0 {
+                    read_bytes(board, arg2, &mut pending)?;
+                }
+                if u32::from_le_bytes(pending) != 0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_nanos(arg.min(20_000_000))
+                }
+            };
+            resume(board, lr);
+            Ok(Call::Idle(wait))
+        }
+        WALLCLOCK => {
+            if arg != 0 {
+                let utc = SystemTime::now().duration_since(UNIX_EPOCH)?;
+                let mut bytes = [0; 16];
+                bytes[..8].copy_from_slice(&utc.as_secs().to_le_bytes());
+                bytes[8..].copy_from_slice(&u64::from(utc.subsec_nanos()).to_le_bytes());
+                write_bytes(board, arg, &bytes)?;
+            }
+            resume(board, lr);
+            Ok(Call::Returned)
+        }
         RANDOM => {
             if arg != 0 && arg2 != 0 {
                 let count = usize::try_from(arg2)?;
@@ -57,14 +100,7 @@ pub(crate) fn dispatch(board: &mut Board, hook: u64) -> Result<Call> {
                 let spans = writable_spans(board, arg, count)?;
                 let mut bytes = vec![0; count];
                 File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-                let mut offset = 0;
-                for (pa, len) in spans {
-                    ensure!(
-                        board.host.write_ram(pa, &bytes[offset..offset + len]),
-                        "RANDOM write outside RAM"
-                    );
-                    offset += len;
-                }
+                write_spans(board, spans, &bytes)?;
             }
             resume(board, lr);
             Ok(Call::Returned)
@@ -200,6 +236,22 @@ fn writable_spans(board: &mut Board, mut va: u64, mut left: usize) -> Result<Vec
         }
     }
     Ok(spans)
+}
+
+fn write_bytes(board: &mut Board, va: u64, bytes: &[u8]) -> Result<()> {
+    let spans = writable_spans(board, va, bytes.len())?;
+    write_spans(board, spans, bytes)
+}
+
+fn write_spans(board: &mut Board, spans: Vec<(u64, usize)>, mut bytes: &[u8]) -> Result<()> {
+    for (pa, len) in spans {
+        ensure!(
+            board.host.write_ram(pa, &bytes[..len]),
+            "guest buffer write outside RAM"
+        );
+        bytes = &bytes[len..];
+    }
+    Ok(())
 }
 
 fn read_bytes(board: &mut Board, mut va: u64, mut out: &mut [u8]) -> Result<()> {

@@ -144,8 +144,15 @@ loads acquire em VA alta, as duas imagens chegaram a
 O boot não encontrou o controlador de interrupções nem a interface de
 debug da CPU. Mesmo assim, com os acessos vetoriais estruturados em uma
 página e os acessos RCpc2 em VA alta, ambas avançaram pela inicialização
-da VM, do alocador e das threads. A última linha do guest foi
-`KPRINTF: kernel_bootstrap_thread: sched_startup`. As duas imagens
-pararam na chamada Linux64 811 (`PREEMPTED`), ainda não implementada.
+da VM, do alocador e das threads, até
+`KPRINTF: kernel_bootstrap_thread: sched_startup`.
+
+O serviço 811 (`PREEMPTED`) cede a thread do host ao agendador Linux.
+O 810 (`IDLE`) espera até o prazo informado, limitado a 20 ms e ao
+orçamento de tempo do run; não dorme com timer vencido ou IPI pendente.
+O próprio guest mantém `vint` e entrega o timer ao retornar; nesse
+caminho Linux64 não se injeta IRQ nem se executa WFI. O serviço 812
+(`WALLCLOCK`) escreve segundos e nanossegundos UTC, separado do
+contador monotônico do guest.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.

@@ -64,6 +64,13 @@ impl Execution {
         }
     }
 
+    pub(crate) fn idle_for(&self, requested: Duration) {
+        let wait = requested.min(self.deadline.saturating_duration_since(Instant::now()));
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn until_stop(&mut self, board: &mut Board) -> End {
         self.until_stop_with(board, |_| Ok(())).unwrap()

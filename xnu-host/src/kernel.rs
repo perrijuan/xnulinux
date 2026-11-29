@@ -368,6 +368,9 @@ pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -
                     Ok(call) => call,
                     Err(error) => break format!("{error:#}"),
                 };
+                if let abi::Call::Idle(wait) = call {
+                    run.idle_for(wait);
+                }
                 if let Some(reason) = console.call(call)? {
                     break reason;
                 }
