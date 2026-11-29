@@ -668,11 +668,11 @@ pub fn run(
         }
     }
     machine.set_traces(&trace);
+    let mut active_points = vec![0x200, 0x400];
     if let Some(hook) = &hook {
-        machine.set_breakpoints(&[0x200, 0x400, hook.activate_at]);
-    } else {
-        machine.set_breakpoints(&[0x200, 0x400]);
+        active_points.push(hook.activate_at);
     }
+    machine.set_breakpoints(&active_points);
     println!(
         "XNU vm_base={:#x} load={load:#x} entry_va={entry_va:#x} entry_pa={entry:#x} image_bytes={:#x} segments={} boot_args={boot_args:#x} sp={sp:#x} EL={} SCTLR_EL1={:#x} HCR_EL2={hcr:#x} budget={budget}",
         image.vm_base,
@@ -686,11 +686,12 @@ pub fn run(
     let mut installed = false;
     let mut faults = BTreeMap::new();
     let mut recovered_faults = 0u64;
-    let mut active_points = vec![0x200, 0x400];
     let stop = loop {
-        let end = run.until_stop_with(&mut machine, |board| {
-            console.state("running", Some(board), None)
-        })?;
+        let end = run.until_stop_with(
+            &mut machine,
+            |pc| !active_points.contains(&pc) && !trace.contains(&pc),
+            |board| console.state("running", Some(board), None),
+        )?;
         if installed && wake_hosted_wfe(&mut machine, &end) {
             continue;
         }
@@ -709,6 +710,7 @@ pub fn run(
                     machine.host.write_ram(pa, &hook.slot.to_le_bytes()),
                     "write Linux64 hook slot"
                 );
+                active_points.retain(|&point| point != hook.activate_at);
                 active_points.push(hook.slot);
                 active_points.extend(hook.el0_entry);
                 if let Some((_, vectors)) = hook.fault_handler {
@@ -785,6 +787,7 @@ pub fn run(
         break end.to_string();
     };
     println!("serial_data_completions={}", run.completions);
+    println!("serial_batched_completions={}", run.batched);
     println!("serial_instruction_access_flag_aborts={}", run.fetch_aborts);
     println!("xnu_kernel_faults_recovered={recovered_faults}");
     let pc = machine.cpu.pc;

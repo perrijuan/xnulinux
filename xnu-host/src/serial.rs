@@ -24,6 +24,7 @@ use crate::host::{CLOCK, PosixHost};
 
 pub(crate) type Board = Machine<PosixHost, NoDevices>;
 const PAGE: u64 = 4096;
+const HOT_SLOTS: usize = 1024;
 
 #[derive(Debug)]
 pub(crate) enum End {
@@ -49,6 +50,8 @@ pub(crate) struct Execution {
     limit: u64,
     pub completions: u64,
     pub fetch_aborts: u64,
+    hot: [u64; HOT_SLOTS],
+    pub batched: u64,
 }
 
 impl Execution {
@@ -63,6 +66,8 @@ impl Execution {
             limit,
             completions: 0,
             fetch_aborts: 0,
+            hot: [0; HOT_SLOTS],
+            batched: 0,
         }
     }
 
@@ -75,16 +80,18 @@ impl Execution {
 
     #[cfg(test)]
     pub(crate) fn until_stop(&mut self, board: &mut Board) -> End {
-        self.until_stop_with(board, |_| Ok(())).unwrap()
+        self.until_stop_with(board, |_| false, |_| Ok(())).unwrap()
     }
 
     pub(crate) fn until_stop_with(
         &mut self,
         board: &mut Board,
+        may_batch: impl Fn(u64) -> bool,
         mut progress: impl FnMut(&Board) -> anyhow::Result<()>,
     ) -> anyhow::Result<End> {
         let interval = Duration::from_secs(1);
         let mut next = Instant::now() + interval;
+        let mut after_native_fault = false;
         loop {
             let now = Instant::now();
             let remaining = self.deadline.saturating_duration_since(now);
@@ -98,6 +105,24 @@ impl Execution {
                 progress(board)?;
                 next = now + interval;
             }
+            let pc = board.cpu.pc;
+            let pstate = board.cpu.pstate;
+            if after_native_fault
+                && self.hot[(pc as usize / 4) % HOT_SLOTS] == pc
+                && pstate.el == 1
+                && pstate.daif == stela_engine::machine::exception::DAIF_ALL
+                && pstate.btype == 0
+                && !pstate.il
+                && !pstate.guarded
+                && may_batch(pc)
+                && !stela_engine::machine::debug::enabled(&board.cpu)
+                && matches!(complete(board, None, &mut false), Ok(true))
+            {
+                self.completions += 1;
+                self.batched += 1;
+                continue;
+            }
+            after_native_fault = false;
             let slice = remaining.min(next.saturating_duration_since(now));
             board.host.last_native_fault = None;
             let stop = board.run_with_budget(RunBudget {
@@ -123,8 +148,17 @@ impl Execution {
                 }
                 _ => return Ok(End::Engine(stop)),
             };
-            match complete(board, fault, write) {
-                Ok(true) => self.completions += 1,
+            let mut batchable = false;
+            let pc = board.cpu.pc;
+            let completed = complete(board, Some((fault, write)), &mut batchable);
+            match completed {
+                Ok(true) => {
+                    self.completions += 1;
+                    after_native_fault = true;
+                    if batchable {
+                        self.hot[(pc as usize / 4) % HOT_SLOTS] = pc;
+                    }
+                }
                 Ok(false) if take_el0_fetch_abort(board) => self.fetch_aborts += 1,
                 Ok(false) => return Ok(End::Engine(stop)),
                 Err((address, outcome)) => return Ok(End::Data { address, outcome }),
@@ -486,7 +520,11 @@ fn complete_structure(
     Ok(true)
 }
 
-fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
+fn complete(
+    board: &mut Board,
+    native_fault: Option<(u64, bool)>,
+    batchable: &mut bool,
+) -> Completion {
     let pc = board.cpu.pc;
     let controls = board.cpu.controls(board.cpu.regime());
     let endian = if board.cpu.pstate.el == 0 {
@@ -509,7 +547,17 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
     let Ok(inst) = Decoder.lift(GuestAddress(pc), word) else {
         return Ok(false);
     };
+    let ordinary = matches!(
+        inst.operation,
+        Operation::Memory { .. } | Operation::MemoryPair { .. }
+    );
+    if native_fault.is_none() && (!ordinary || controls.stage2) {
+        return Ok(false);
+    }
     if let Operation::Atomic(op) = inst.operation {
+        let Some((fault, _)) = native_fault else {
+            return Ok(false);
+        };
         let completed = complete_atomic(board, fault, op)?;
         if completed {
             retire_data(&mut board.cpu);
@@ -517,6 +565,9 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
         return Ok(completed);
     }
     if let Operation::Simd(simd::Operand::StructureMemory(op)) = inst.operation {
+        let Some((fault, failed_write)) = native_fault else {
+            return Ok(false);
+        };
         if !complete_structure(board, fault, failed_write, op)? {
             return Ok(false);
         }
@@ -700,8 +751,8 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
     } else {
         updated
     };
-    if address != fault
-        || store != failed_write
+    let high = address >= mmu::placement::UPPER_HALF;
+    if native_fault.map_or(!high, |(fault, write)| address != fault || store != write)
         || !matches!(bytes, 1 | 2 | 4 | 8 | 16)
         || (mode != AddressMode::Offset && regs[..count].contains(&Data::Int(base)))
         || misaligned_sp(&board.cpu, controls.sctlr, base, original)
@@ -709,6 +760,7 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
     {
         return Ok(false);
     }
+    *batchable = ordinary && high;
     let size = u64::from(bytes);
     let split_vector_pair = count == 2 && bytes == 16 && address % 16 == 8;
     let mut physical = [[(0, 0); 2]; 2];

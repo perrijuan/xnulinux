@@ -106,7 +106,7 @@ pub fn run(console: &mut Console) -> anyhow::Result<()> {
     let mut board = fixture(false);
     let mut run = Execution::bounded(100, std::time::Duration::from_secs(5));
     console.state("running", Some(&board), None)?;
-    match run.until_stop_with(&mut board, |_| Ok(()))? {
+    match run.until_stop_with(&mut board, |_| false, |_| Ok(()))? {
         End::Engine(Stop::Breakpoint(HOOK)) => {}
         stop => panic!(
             "before KPRINTF: {stop:?}, pc={:#x}, first exception={:?}",
@@ -125,7 +125,7 @@ pub fn run(console: &mut Console) -> anyhow::Result<()> {
     assert_eq!(board.cpu.pc, KPRINTF_RETURN);
     assert_eq!(board.cpu.state.x[0], 0);
     console.call(Call::Kprintf { line, return_pc })?;
-    let stop = run.until_stop_with(&mut board, |_| Ok(()))?;
+    let stop = run.until_stop_with(&mut board, |_| false, |_| Ok(()))?;
     assert!(
         matches!(stop, End::Engine(Stop::Breakpoint(HOOK))),
         "{stop:?}"
@@ -274,6 +274,39 @@ fn ttbr1_split_load_and_non_temporal_store() {
     let mut second = [0; 8];
     assert!(board.read_physical(DATA_PA + 8, &mut second));
     assert_eq!(u64::from_le_bytes(second), 42);
+}
+
+#[test]
+fn batches_known_adjacent_high_va_accesses_but_not_breakpoints() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    let code: Vec<_> = [
+        0xf940_0049u32, // ldr x9, [x2]
+        0xf900_0049,    // str x9, [x2]
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    assert!(board.host.write_ram(CODE_PA, &code));
+    let mut run = Execution::new(100);
+    for (breakpoint, expected_batched, expected_x9) in
+        [(VA + 8, 0, 33), (VA + 8, 1, 34), (VA + 4, 1, 35)]
+    {
+        board.cpu.pc = VA;
+        board.set_breakpoints(&[breakpoint]);
+        assert!(
+            board
+                .host
+                .write_ram(DATA_PA, &u64::to_le_bytes(expected_x9))
+        );
+        let stop = run
+            .until_stop_with(&mut board, |pc| pc != breakpoint, |_| Ok(()))
+            .unwrap();
+        assert!(matches!(stop, End::Engine(Stop::Breakpoint(pc)) if pc == breakpoint));
+        assert_eq!(board.cpu.state.x[9], expected_x9);
+        assert_eq!(run.batched, expected_batched);
+    }
+    assert_eq!(run.completions, 5);
 }
 
 #[test]
