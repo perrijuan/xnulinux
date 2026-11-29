@@ -524,6 +524,7 @@ fn linux64_scheduler_calls_resume_and_honor_idle_deadlines() {
     for (args, expected) in [
         ([811, 1, 0], Call::Returned),
         ([811, 0, 0], Call::Returned),
+        ([841, 0x8000_0000, 0], Call::Returned),
         ([810, 0, 1], Call::Idle(Duration::ZERO)),
         ([810, u64::MAX, pending], Call::Idle(Duration::ZERO)),
         ([810, 250_000, 0], Call::Idle(Duration::from_micros(250))),

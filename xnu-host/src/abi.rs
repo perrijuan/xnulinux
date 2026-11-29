@@ -19,6 +19,7 @@ const PREEMPTED: u64 = 811;
 const WALLCLOCK: u64 = 812;
 const DISK_SIZE: u64 = 821;
 const RANDOM: u64 = 822;
+const IPI: u64 = 841;
 const HALT: u64 = 992;
 const RAMDISK_SIZE: u64 = 995;
 const CONSOLE_WRITE: u64 = 996;
@@ -63,6 +64,11 @@ pub(crate) fn dispatch(board: &mut Board, hook: u64) -> Result<Call> {
         }
         PREEMPTED => {
             thread::yield_now();
+            resume(board, lr);
+            Ok(Call::Returned)
+        }
+        IPI => {
+            // The only PE is already awake; XNU has set its pending word.
             resume(board, lr);
             Ok(Call::Returned)
         }
