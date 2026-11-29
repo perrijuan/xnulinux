@@ -13,7 +13,6 @@ use stela_engine::{
 use crate::disk::Disk;
 
 pub(crate) const CLOCK: u64 = 24_000_000;
-pub(crate) const UPPER: u64 = 0xffff_8000_0000_0000;
 const MAX_CODE_BYTES: usize = 8 * 1024 * 1024;
 const CODE_ALIGN: usize = 8;
 const HOST_PAGE_BYTES: usize = 4096;
@@ -174,8 +173,7 @@ impl PosixHost {
 
     fn guest_fault(&mut self, address: u64, write: bool) -> Option<FaultCause> {
         let regime = self.regime?;
-        if address < UPPER
-            || regime.requester.el != 1
+        if regime.requester.el != 1
             || regime.controls.regime != mmu::Regime::El10
             || regime.controls.sctlr & 1 == 0
             || regime.controls.stage2

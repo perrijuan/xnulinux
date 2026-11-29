@@ -28,6 +28,10 @@ const KPRINTF_RETURN: u64 = VA + 6 * 4;
 static TEST_RAM: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn fixture(readonly: bool) -> Board {
+    fixture_with_ttbr0(readonly, 0)
+}
+
+fn fixture_with_ttbr0(readonly: bool, ttbr0: u64) -> Board {
     let mut host = PosixHost::new(RAM, 2 * 1024 * 1024).unwrap();
     let mut table = |base: u64, index: u64, entry: u64| {
         assert!(host.write_ram(base + 8 * index, &entry.to_le_bytes()));
@@ -67,6 +71,7 @@ fn fixture(readonly: bool) -> Board {
     let sctlr = cpu.read(Register::SCTLR_EL1) | 1;
     for (register, value) in [
         (Register::SCTLR_EL1, sctlr),
+        (Register::TTBR0_EL1, ttbr0),
         (Register::TTBR1_EL1, RAM),
         (Register::TCR_EL1, 25 | (25 << 16) | (2 << 30) | (2 << 32)),
         (Register::MAIR_EL1, 0xff),
@@ -274,8 +279,8 @@ fn ttbr1_split_load_and_non_temporal_store() {
 #[test]
 fn indexed_pairs_and_singles_write_back_in_both_address_halves() {
     let _ram = TEST_RAM.lock().unwrap();
-    let mut board = fixture(false);
     let root = RAM + 0x9000;
+    let mut board = fixture_with_ttbr0(false, root);
     for (slot, desc) in [
         (root, (root + 0x1000) | 3),
         (root + 0x1000, (root + 0x2000) | 3),
@@ -283,7 +288,6 @@ fn indexed_pairs_and_singles_write_back_in_both_address_halves() {
     ] {
         assert!(board.host.write_ram(slot, &desc.to_le_bytes()));
     }
-    board.cpu.registers.set_raw(Register::TTBR0_EL1, 0, root);
     for base in [DATA, 0x1000] {
         board.cpu.state.x[1] = base;
         board.cpu.state.x[2] = base + 32;
@@ -305,6 +309,56 @@ fn indexed_pairs_and_singles_write_back_in_both_address_halves() {
             [base, base + 32, 0x1234, 0x5678, 0x1234, 0x5678, 0x1234]
         );
     }
+}
+
+#[test]
+fn lower_address_fault_reaches_xnu_before_indexed_store_writes_back() {
+    use crate::kernel::{prepare_fault, retry_fault};
+
+    let _ram = TEST_RAM.lock().unwrap();
+    let root = RAM + 0x9000;
+    let far = 0x1000;
+    let mut board = fixture_with_ttbr0(false, root);
+    board.cpu.state.x[1] = far;
+    board.cpu.state.x[3] = 123;
+    board.cpu.state.x[4] = 456;
+    assert!(board.host.write_ram(CODE_PA, &0xa8811023u32.to_le_bytes()));
+    let mut run = Execution::new(100);
+    assert!(matches!(
+        run.until_stop(&mut board),
+        End::Engine(Stop::Breakpoint(pc)) if pc == VBAR + 0x200
+    ));
+    assert_eq!(board.cpu.state.x[1], far);
+    assert_eq!(cell(&mut board), 33);
+    let fault = prepare_fault(&mut board, VBAR, VA + 0x200, VA + 0x300).unwrap_or_else(|| {
+        panic!(
+            "ESR={:#x} FAR={:#x} SPSR={:#x} ELR={:#x}",
+            board.cpu.read(Register::ESR_EL1),
+            board.cpu.read(Register::FAR_EL1),
+            board.cpu.read(Register::SPSR_EL1),
+            board.cpu.read(Register::ELR_EL1),
+        )
+    });
+    assert_eq!(board.cpu.state.x[0], far);
+    assert_eq!(board.cpu.state.x[1], 0x9600_0045);
+
+    for (slot, desc) in [
+        (root, (root + 0x1000) | 3),
+        (root + 0x1000, (root + 0x2000) | 3),
+        (root + 0x2008, DATA_PA | AF | XN | 3),
+    ] {
+        assert!(board.host.write_ram(slot, &desc.to_le_bytes()));
+    }
+    board.cpu.state.x[0] = 0;
+    assert!(retry_fault(&mut board, fault).is_none());
+    assert_eq!(board.cpu.state.x[1], far);
+    board.set_breakpoints(&[VA + 4]);
+    assert!(matches!(
+        run.until_stop(&mut board),
+        End::Engine(Stop::Breakpoint(pc)) if pc == VA + 4
+    ));
+    assert_eq!(board.cpu.state.x[1], far + 16);
+    assert_eq!(cell(&mut board), 123);
 }
 
 #[test]

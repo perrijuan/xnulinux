@@ -86,7 +86,7 @@ pub(crate) fn prepare_fault(
         || board.cpu.read(Register::VBAR_EL1) & !0x7ff != vectors
         || board.cpu.pc != vectors + if sp { 0x200 } else { 0 }
         || !in_kernel(pc)
-        || !in_kernel(far)
+        || !(in_kernel(far) || (1..1 << 48).contains(&far))
     {
         return None;
     }
