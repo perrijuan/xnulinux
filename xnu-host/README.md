@@ -142,8 +142,10 @@ TTBR1 do guest, sem alterar TTBR0. Com o nó `/defaults` e o suporte aos
 loads acquire em VA alta, as duas imagens chegaram a
 `KPRINTF: kprintf initialized` e `KPRINTF: kernel_bootstrap: vm_mem_bootstrap`.
 O boot não encontrou o controlador de interrupções nem a interface de
-debug da CPU, mas o fallback para acessos vetoriais estruturados em uma
-página permitiu avançar até `kernel_bootstrap: zalloc` e `zone_init`.
-As duas imagens pararam em `0xfffffff009de3060` (instrução `0x99008008`).
+debug da CPU. Mesmo assim, com os acessos vetoriais estruturados em uma
+página e os acessos RCpc2 em VA alta, ambas avançaram pela inicialização
+da VM, do alocador e das threads. A última linha do guest foi
+`KPRINTF: kernel_bootstrap_thread: sched_startup`. As duas imagens
+pararam na chamada Linux64 811 (`PREEMPTED`), ainda não implementada.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.

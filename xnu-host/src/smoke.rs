@@ -444,6 +444,17 @@ fn ttbr1_release_store_writes_data() {
 }
 
 #[test]
+fn ttbr1_rcpc2_release_store_writes_displaced_data() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    board.cpu.state.x[0] = DATA;
+    board.cpu.state.x[8] = 0x8877_6655;
+    let run = run_words(&mut board, &[0x99008008, 0xb9400801]);
+    assert_eq!(run.completions, 2);
+    assert_eq!(board.cpu.state.x[1], 0x8877_6655);
+}
+
+#[test]
 fn ttbr1_lse_rmw_returns_old_values() {
     let _ram = TEST_RAM.lock().unwrap();
     for (word, old, source, expected) in [

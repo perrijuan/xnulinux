@@ -434,20 +434,24 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
             )
         }
         Operation::Ordered(ordered::Operand::Transfer {
-            feature: ordered::Feature::Base | ordered::Feature::Rcpc,
+            feature: ordered::Feature::Base | ordered::Feature::Rcpc | ordered::Feature::Rcpc2,
             kind,
             bytes,
             data,
             base,
             displacement,
-            extension: ordered::LoadExtension::Zero,
+            extension,
         }) => (
             if kind == ordered::Kind::Release {
                 MemoryTransfer::Store
             } else {
                 MemoryTransfer::Load {
-                    signed: false,
-                    width: if bytes == 8 { Width::X64 } else { Width::W32 },
+                    signed: matches!(extension, ordered::LoadExtension::Sign(_)),
+                    width: match extension {
+                        ordered::LoadExtension::Sign(width) => width,
+                        ordered::LoadExtension::Zero if bytes == 8 => Width::X64,
+                        ordered::LoadExtension::Zero => Width::W32,
+                    },
                 }
             },
             bytes,
