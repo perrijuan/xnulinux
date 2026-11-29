@@ -186,6 +186,9 @@ fault e tenta novamente, sem mudar as proteções dos segmentos ou
 forçar a escrita no host. Com isso, o KC passou pela inicialização de
 rede, pelos autotestes do Skywalk e pela configuração da interface `lo0`.
 Sem disco anexado, as consultas de tamanho do disco e do RAM disk retornam
-zero, como no `xnu.ko`; o KC chega à espera pela mídia raiz.
+zero, como no `xnu.ko`; o KC chega à espera pela mídia raiz. Com uma única
+CPU, o host não injeta uma interrupção para o IPI sinalizado pelo guest.
+O host pode acordar um `WFE` para que o XNU continue verificando a condição
+de espera, sem acordar um `WFI`.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.

@@ -567,6 +567,26 @@ fn linux64_disk_size_reports_no_attached_disk() {
 }
 
 #[test]
+fn hosted_wfe_can_resume_without_waking_wfi() {
+    use crate::kernel::wake_hosted_wfe;
+
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    let words = [0xd503_205fu32, 0xd503_207f]; // wfe; wfi
+    let code: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert!(board.host.write_ram(CODE_PA, &code));
+    let mut run = Execution::new(100);
+    let stop = run.until_stop(&mut board);
+    assert_eq!(board.cpu.pc, VA);
+    assert!(wake_hosted_wfe(&mut board, &stop));
+    let stop = run.until_stop(&mut board);
+    assert!(matches!(stop, End::Engine(Stop::Waiting)));
+    assert_eq!(board.cpu.pc, VA + 4);
+    assert!(!wake_hosted_wfe(&mut board, &stop));
+    assert!(!board.cpu.event_is_set());
+}
+
+#[test]
 fn linux64_random_writes_only_to_writable_guest_ram() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);

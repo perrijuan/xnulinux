@@ -116,6 +116,21 @@ pub(crate) fn retry_fault(board: &mut Board, fault: DeferredFault) -> Option<Str
     })
 }
 
+pub(crate) fn wake_hosted_wfe(board: &mut Board, stop: &End) -> bool {
+    const WFE: [u8; 4] = 0xd503_205fu32.to_le_bytes();
+    let mut instruction = [0; 4];
+    if !matches!(stop, End::Engine(Stop::Waiting))
+        || board.cpu.pstate.el != 1
+        || board.waits_for_interrupt()
+        || !board.read_virtual(board.cpu.pc, &mut instruction)
+        || instruction != WFE
+    {
+        return false;
+    }
+    board.cpu.signal_event();
+    true
+}
+
 fn boot_cpu_profile() -> CpuProfile {
     CpuProfile {
         name: "bounded XNU smoke, one Apple M2 PE",
@@ -528,6 +543,9 @@ pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -
         let end = run.until_stop_with(&mut machine, |board| {
             console.state("running", Some(board), None)
         })?;
+        if installed && wake_hosted_wfe(&mut machine, &end) {
+            continue;
+        }
         if let (End::Engine(Stop::Breakpoint(pc)), Some(hook)) = (&end, &hook) {
             if !installed && *pc == hook.activate_at {
                 if let Some(starts) = hook.thread_starts {
