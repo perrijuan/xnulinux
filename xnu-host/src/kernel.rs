@@ -8,8 +8,11 @@ use object::{
 };
 use stela_contracts::{Chip, identity::Identity};
 use stela_engine::machine::{
-    Cpu, CpuProfile, Host, Machine, NoDevices, Stop, cpu::HCR_API, exception::Pstate,
-    registers::encodings::MPIDR_EL1, system::Register,
+    Cpu, CpuProfile, Host, Machine, NoDevices, Stop,
+    cpu::HCR_API,
+    exception::Pstate,
+    registers::encodings::{DCZID_EL0, MPIDR_EL1},
+    system::Register,
 };
 use stela_loader::{
     apple_device_tree::{DeviceTree, Node},
@@ -29,6 +32,7 @@ const RAM_BASE: u64 = 0x8_0000_0000;
 const RAM_BYTES: usize = 128 * 1024 * 1024;
 const BOOT_MPIDR: u64 = 0x8000_0000;
 const PAGE: u64 = 0x4000;
+const XNU_ZERO_BLOCK_BYTES: u64 = 64;
 const MSR: u32 = 0xd510_109f;
 const PACIBSP: u32 = 0xd503_237f;
 const ARM_INIT_VA: u64 = 0xffff_fff0_0a73_b064;
@@ -37,6 +41,34 @@ struct ConsoleHook<'a> {
     activate_at: u64,
     slot: u64,
     thread_starts: Option<&'a [u8]>,
+}
+
+fn boot_cpu_profile() -> CpuProfile {
+    CpuProfile {
+        name: "bounded XNU smoke, one Apple M2 PE",
+        chip: Chip::AppleM2,
+        counter_frequency: CLOCK,
+        fixed: vec![
+            (MPIDR_EL1, BOOT_MPIDR),
+            (DCZID_EL0, u64::from((XNU_ZERO_BLOCK_BYTES / 4).ilog2())),
+        ],
+        processors: vec![Identity {
+            midr: 0x611f_0320,
+            mpidr: BOOT_MPIDR,
+            clock: None,
+            caches: None,
+        }],
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn boot_cpu_profile_matches_the_xnu_bzero_stride() -> Result<()> {
+    let cpu = Cpu::of(Chip::AppleM2, RAM_BASE, Pstate::reset(1));
+    let host = PosixHost::new(RAM_BASE + RAM_BYTES as u64, PAGE as usize)?;
+    let board = Machine::new(cpu, host, NoDevices, boot_cpu_profile(), native_target());
+    assert_eq!(4 << (board.cpu.read(Register::DCZID_EL0) & 0xf), 64);
+    Ok(())
 }
 
 fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<ConsoleHook<'a>>> {
@@ -322,19 +354,7 @@ pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -
     cpu.state.x[0] = boot_args;
     cpu.state.sp = sp;
     let oslsr_before = cpu.read(Register::OSLSR_EL1);
-    let profile = CpuProfile {
-        name: "bounded XNU smoke, one Apple M2 PE",
-        chip,
-        counter_frequency: CLOCK,
-        fixed: vec![(MPIDR_EL1, BOOT_MPIDR)],
-        processors: vec![Identity {
-            midr: 0x611f_0320,
-            mpidr: BOOT_MPIDR,
-            clock: None,
-            caches: None,
-        }],
-    };
-    let mut machine = Machine::new(cpu, host, NoDevices, profile, native_target());
+    let mut machine = Machine::new(cpu, host, NoDevices, boot_cpu_profile(), native_target());
     let mut trace = known_pcs(&image, &bytes, load, MSR)
         .into_iter()
         .filter(|(_, va)| va.abs_diff(entry_va) < 0x1_0000)

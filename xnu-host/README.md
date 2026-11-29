@@ -159,7 +159,9 @@ Tal como `xnu.ko`, o host passa `-noprogress`: sem framebuffer,
 o desenho da barra de progresso na inicialização do IOKit não se aplica.
 As duas imagens passaram de `sched_startup` e chegaram a `PE_init_iokit`.
 O fallback também recupera acessos SIMD estruturados que cruzam páginas
-de RAM, validando ambas antes de alterar dados. Os testes de boot pararam
-em pânicos do alocador após as mensagens de versão do iBoot.
+de RAM, validando ambas antes de alterar dados. O perfil de boot informa
+blocos de 64 bytes para `DC ZVA`, o passo usado pelo `bzero` do XNU.
+Com isso, o k27 passou dos pânicos do alocador após as mensagens de
+versão do iBoot e chegou à inicialização de buffers do BSD.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.
