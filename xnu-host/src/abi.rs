@@ -11,12 +11,13 @@ use stela_engine::machine::{
     mmu::{self, Access, MemoryType, Outcome, alignment::MemoryCheck},
 };
 
-use crate::serial::Board;
+use crate::{disk::MAX_TRANSFER, serial::Board};
 
 const KERNEL_TABLES: u64 = 210;
 const IDLE: u64 = 810;
 const PREEMPTED: u64 = 811;
 const WALLCLOCK: u64 = 812;
+const DISK_RW: u64 = 820;
 const DISK_SIZE: u64 = 821;
 const RANDOM: u64 = 822;
 const IPI: u64 = 841;
@@ -103,7 +104,19 @@ pub(crate) fn dispatch(board: &mut Board, hook: u64) -> Result<Call> {
         }
         DISK_SIZE | RAMDISK_SIZE => {
             if arg != 0 {
-                write_bytes(board, arg, &0u64.to_le_bytes())?;
+                let size = if id == DISK_SIZE {
+                    board.host.disk.as_ref().map_or(0, |disk| disk.size)
+                } else {
+                    0
+                };
+                write_bytes(board, arg, &size.to_le_bytes())?;
+            }
+            resume(board, lr);
+            Ok(Call::Returned)
+        }
+        DISK_RW => {
+            if arg != 0 {
+                disk_io(board, arg)?;
             }
             resume(board, lr);
             Ok(Call::Returned)
@@ -169,6 +182,80 @@ fn resume(board: &mut Board, lr: u64) {
     board.cpu.state.x[0] = 0;
     board.cpu.pc = lr;
     board.cpu.pstate.btype = 0;
+}
+
+fn disk_io(board: &mut Board, request: u64) -> Result<()> {
+    let mut args = [0; 32];
+    read_bytes(board, request, &mut args)?;
+    let field = |offset| u64::from_le_bytes(args[offset..offset + 8].try_into().unwrap());
+    let (write, offset, len, buffer) = (field(0), field(8), field(16), field(24));
+    let result = writable_spans(
+        board,
+        request
+            .checked_add(32)
+            .context("disk result address overflow")?,
+        8,
+    )?;
+    let moved = transfer_disk(board, write, offset, len, buffer)
+        .map_or_else(|errno| -i64::from(errno), |count| count as i64);
+    write_spans(board, result, &moved.to_le_bytes())
+}
+
+fn transfer_disk(
+    board: &mut Board,
+    write: u64,
+    offset: u64,
+    len: u64,
+    buffer: u64,
+) -> std::result::Result<usize, i32> {
+    let disk = board.host.disk.as_ref().ok_or(libc::ENXIO)?;
+    if write > 1 || len > MAX_TRANSFER || offset > i64::MAX as u64 {
+        return Err(libc::EINVAL);
+    }
+    if write != 0 && !disk.writable {
+        return Err(libc::EROFS);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    if buffer == 0 {
+        return Err(libc::EFAULT);
+    }
+    let host_errno = |err: std::io::Error| err.raw_os_error().unwrap_or(libc::EIO);
+    if write == 0 {
+        let len = len.min(disk.size.saturating_sub(offset)) as usize;
+        let spans = writable_spans(board, buffer, len).map_err(|_| libc::EFAULT)?;
+        let mut bytes = vec![0; len];
+        let count = board
+            .host
+            .disk
+            .as_ref()
+            .unwrap()
+            .read(offset, &mut bytes)
+            .map_err(host_errno)?;
+        let mut left = &bytes[..count];
+        for (pa, len) in spans {
+            if left.is_empty() {
+                break;
+            }
+            let part = len.min(left.len());
+            if !board.host.write_ram(pa, &left[..part]) {
+                return Err(libc::EFAULT);
+            }
+            left = &left[part..];
+        }
+        Ok(count)
+    } else {
+        let mut bytes = vec![0; len as usize];
+        read_bytes(board, buffer, &mut bytes).map_err(|_| libc::EFAULT)?;
+        board
+            .host
+            .disk
+            .as_ref()
+            .unwrap()
+            .write(offset, &bytes)
+            .map_err(host_errno)
+    }
 }
 
 fn install_kernel_tables(board: &mut Board, source: u64) -> Result<()> {

@@ -567,6 +567,78 @@ fn linux64_disk_size_reports_no_attached_disk() {
 }
 
 #[test]
+fn linux64_disk_moves_bytes_and_requires_explicit_writes() {
+    use crate::disk::Disk;
+
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    assert!(board.host.write_ram(
+        RAM + 0x2000 + 8 * (((DATA + 0x1000) >> 12) & 511),
+        &(NEXT_DATA_PA | AF | XN | 3).to_le_bytes(),
+    ));
+    let file = std::env::temp_dir().join(format!("xnu-host-disk-{}", std::process::id()));
+    let mut initial = [0; 1024];
+    initial[510..514].copy_from_slice(b"disk");
+    std::fs::write(&file, initial).unwrap();
+    let call = |board: &mut Board, id, arg| {
+        board.cpu.pc = KPRINTF_RETURN - 4;
+        board.cpu.state.x[..3].copy_from_slice(&[id, arg, 0]);
+        let stop = Execution::new(board.statistics.blocks + 100).until_stop(board);
+        assert!(matches!(stop, End::Engine(Stop::Breakpoint(HOOK))));
+        assert_eq!(dispatch(board, HOOK).unwrap(), Call::Returned);
+        assert_eq!(board.cpu.pc, KPRINTF_RETURN);
+        assert_eq!(board.cpu.state.x[0], 0);
+    };
+    let transfer = |board: &mut Board, write, off, len, buf| {
+        for (index, word) in [write, off, len, buf, u64::MAX].iter().enumerate() {
+            assert!(
+                board
+                    .host
+                    .write_ram(DATA_PA + 8 * index as u64, &word.to_le_bytes())
+            );
+        }
+        call(board, 820, DATA);
+        let mut result = [0; 8];
+        assert!(board.read_physical(DATA_PA + 32, &mut result));
+        i64::from_le_bytes(result)
+    };
+    let buf = DATA + 0xffe;
+    assert_eq!(
+        transfer(&mut board, 0, 510, 4, buf),
+        -i64::from(libc::ENXIO)
+    );
+    board.host.disk = Some(Disk::open(&file, false).unwrap());
+    call(&mut board, 821, DATA);
+    assert_eq!(cell(&mut board), 1024);
+    assert_eq!(transfer(&mut board, 0, 510, 4, buf), 4);
+    let mut first = [0; 2];
+    let mut second = [0; 2];
+    assert!(board.read_physical(DATA_PA + 0xffe, &mut first));
+    assert!(board.read_physical(NEXT_DATA_PA, &mut second));
+    assert_eq!((&first, &second), (b"di", b"sk"));
+    assert_eq!(transfer(&mut board, 0, 1023, 4, buf), 1);
+    assert_eq!(
+        transfer(&mut board, 0, 510, 4, VA),
+        -i64::from(libc::EFAULT)
+    );
+    assert_eq!(
+        transfer(&mut board, 1, 100, 4, buf),
+        -i64::from(libc::EROFS)
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), initial);
+    board.host.disk = Some(Disk::open(&file, true).unwrap());
+    assert_eq!(
+        transfer(&mut board, 1, 1023, 4, buf),
+        -i64::from(libc::ENOSPC)
+    );
+    assert!(board.host.write_ram(DATA_PA + 0xffe, b"da"));
+    assert!(board.host.write_ram(NEXT_DATA_PA, b"ta"));
+    assert_eq!(transfer(&mut board, 1, 100, 4, buf), 4);
+    assert_eq!(&std::fs::read(&file).unwrap()[100..104], b"data");
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
 fn hosted_wfe_can_resume_without_waking_wfi() {
     use crate::kernel::wake_hosted_wfe;
 

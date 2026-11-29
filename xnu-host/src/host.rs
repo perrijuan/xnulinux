@@ -10,6 +10,8 @@ use stela_engine::{
     },
 };
 
+use crate::disk::Disk;
+
 pub(crate) const CLOCK: u64 = 24_000_000;
 pub(crate) const UPPER: u64 = 0xffff_8000_0000_0000;
 const MAX_CODE_BYTES: usize = 8 * 1024 * 1024;
@@ -115,6 +117,7 @@ pub(crate) struct PosixHost {
     runner: NativeRunner,
     clock: Instant,
     regime: Option<Regime>,
+    pub(crate) disk: Option<Disk>,
     pub(crate) native_runs: u64,
     pub(crate) exceptions: u64,
     pub(crate) first_exception: Option<Event>,
@@ -135,6 +138,7 @@ impl PosixHost {
             runner: NativeRunner::new(Vec::new())?,
             clock: Instant::now(),
             regime: None,
+            disk: None,
             native_runs: 0,
             exceptions: 0,
             first_exception: None,

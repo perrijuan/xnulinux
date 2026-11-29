@@ -24,6 +24,7 @@ use stela_loader::{
 use crate::{
     abi,
     console::Console,
+    disk::Disk,
     host::{CLOCK, PosixHost, native_target},
     rebase,
     serial::{Board, End, Execution},
@@ -483,7 +484,23 @@ fn known_pcs(image: &KernelCollection, bytes: &[u8], load: u64, wanted: u32) -> 
         .collect()
 }
 
-pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -> Result<()> {
+#[derive(Default)]
+pub struct BootOptions<'a> {
+    pub disk: Option<&'a Path>,
+    pub disk_rw: bool,
+}
+
+pub fn run(
+    path: &Path,
+    budget: u64,
+    timeout: Duration,
+    options: &BootOptions<'_>,
+    console: &mut Console,
+) -> Result<()> {
+    let disk = options
+        .disk
+        .map(|path| Disk::open(path, options.disk_rw))
+        .transpose()?;
     let bytes = fs::read(path)?;
     let image = if bytes.get(12..16) == Some(&MH_FILESET.to_le_bytes()) {
         KernelCollection::parse(&bytes)?
@@ -496,6 +513,7 @@ pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -
     let entry = image.physical_address(load, entry_va)?;
     let chip = Chip::AppleM2;
     let mut host = PosixHost::new(RAM_BASE, RAM_BYTES)?;
+    host.disk = disk;
     load_image(&mut host, &image, &bytes, load)?;
     let (boot_args, sp) = boot_arguments(&mut host, &image, load)?;
     let mut cpu = Cpu::of(chip, entry, Pstate::reset(1));
