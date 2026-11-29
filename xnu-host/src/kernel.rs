@@ -52,6 +52,7 @@ struct ConsoleHook<'a> {
     slot: u64,
     thread_starts: Option<&'a [u8]>,
     fault_handler: Option<(u64, u64)>,
+    el0_entry: Option<u64>,
 }
 
 pub(crate) struct DeferredFault {
@@ -141,6 +142,17 @@ pub(crate) fn wake_hosted_wfe(board: &mut Board, stop: &End) -> bool {
     true
 }
 
+pub(crate) fn select_hosted_kernel_stack(cpu: &mut Cpu) {
+    if cpu.pstate.el == 1 && !cpu.pstate.guarded && !cpu.pstate.sp {
+        let sp = cpu.state.sp;
+        cpu.set_pstate(Pstate {
+            sp: true,
+            ..cpu.pstate
+        });
+        cpu.state.sp = sp;
+    }
+}
+
 fn boot_cpu_profile() -> CpuProfile {
     CpuProfile {
         name: "bounded XNU smoke, one Apple M2 PE",
@@ -185,7 +197,7 @@ fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<
         while let Some(cmd) = cmds.next()? {
             if let Some(symtab) = cmd.symtab()? {
                 let symbols = symtab.symbols::<Header, _>(LittleEndian, bytes)?;
-                let mut found = [None; 7];
+                let mut found = [None; 8];
                 for symbol in symbols.iter().filter(|s| s.n_type() & N_TYPE == N_SECT) {
                     let name = symbol
                         .name(LittleEndian, symbols.strings())
@@ -198,6 +210,7 @@ fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<
                         b"_linux64_slide",
                         b"_linux64_kernel_fault",
                         b"_ExceptionVectorsBase",
+                        b"_linux64_el0_run",
                     ]
                     .iter()
                     .position(|&wanted| name == wanted)
@@ -208,7 +221,7 @@ fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<
                 return Ok(found);
             }
         }
-        Ok([None; 7])
+        Ok([None; 8])
     })()
     .map_err(|e| anyhow!("read kernel symbols: {e}"))?;
     let [
@@ -219,6 +232,7 @@ fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<
         slide,
         kernel_fault,
         vectors,
+        el0_entry,
     ] = parsed
     else {
         return Ok(None);
@@ -282,6 +296,12 @@ fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<
         slot,
         thread_starts,
         fault_handler,
+        el0_entry: el0_entry.filter(|&pc| {
+            pc.is_multiple_of(4)
+                && image
+                    .segment_containing(pc)
+                    .is_some_and(|s| s.initial_protection & 4 != 0)
+        }),
     }))
 }
 
@@ -690,12 +710,25 @@ pub fn run(
                     "write Linux64 hook slot"
                 );
                 active_points.push(hook.slot);
+                active_points.extend(hook.el0_entry);
                 if let Some((_, vectors)) = hook.fault_handler {
                     active_points.extend([vectors, vectors + 0x200, hook.slot + 4]);
                 }
                 machine.set_breakpoints(&active_points);
                 installed = true;
                 console.host_line(&format!("HOOK abi=5 pc={:#x}", hook.slot))?;
+                continue;
+            }
+            if installed && hook.el0_entry == Some(*pc) {
+                select_hosted_kernel_stack(&mut machine.cpu);
+                let mut points = active_points.clone();
+                points.retain(|&point| point != *pc);
+                machine.set_breakpoints(&points);
+                let step = machine.run(machine.statistics.blocks + 1);
+                machine.set_breakpoints(&active_points);
+                if !matches!(step, Stop::Budget) {
+                    break format!("{step:?}");
+                }
                 continue;
             }
             if installed && let Some((handler, vectors)) = hook.fault_handler {

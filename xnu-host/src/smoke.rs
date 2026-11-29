@@ -364,6 +364,27 @@ fn lower_address_fault_reaches_xnu_before_indexed_store_writes_back() {
 }
 
 #[test]
+fn hosted_el0_entry_can_save_and_restore_the_user_stack() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    board
+        .cpu
+        .set_pstate(stela_engine::machine::exception::Pstate {
+            sp: false,
+            ..board.cpu.pstate
+        });
+    let kernel_sp = DATA + 128;
+    let user_sp = 0x2000;
+    board.cpu.state.sp = kernel_sp;
+    crate::kernel::select_hosted_kernel_stack(&mut board.cpu);
+    board.cpu.state.x[1] = user_sp;
+    run_words(&mut board, &[0xd538410a, 0xd5184101]); // mrs x10, sp_el0; msr sp_el0, x1
+    assert_eq!(board.cpu.state.x[10], kernel_sp);
+    assert_eq!(board.cpu.state.sp, kernel_sp);
+    assert_eq!(board.cpu.sp(0), user_sp);
+}
+
+#[test]
 fn ttbr1_simd_store_and_load() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);
