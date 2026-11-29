@@ -17,8 +17,10 @@ const KERNEL_TABLES: u64 = 210;
 const IDLE: u64 = 810;
 const PREEMPTED: u64 = 811;
 const WALLCLOCK: u64 = 812;
+const DISK_SIZE: u64 = 821;
 const RANDOM: u64 = 822;
 const HALT: u64 = 992;
+const RAMDISK_SIZE: u64 = 995;
 const CONSOLE_WRITE: u64 = 996;
 const ASSERT: u64 = 997;
 const KPRINTF: u64 = 998;
@@ -89,6 +91,13 @@ pub(crate) fn dispatch(board: &mut Board, hook: u64) -> Result<Call> {
                 bytes[..8].copy_from_slice(&utc.as_secs().to_le_bytes());
                 bytes[8..].copy_from_slice(&u64::from(utc.subsec_nanos()).to_le_bytes());
                 write_bytes(board, arg, &bytes)?;
+            }
+            resume(board, lr);
+            Ok(Call::Returned)
+        }
+        DISK_SIZE | RAMDISK_SIZE => {
+            if arg != 0 {
+                write_bytes(board, arg, &0u64.to_le_bytes())?;
             }
             resume(board, lr);
             Ok(Call::Returned)

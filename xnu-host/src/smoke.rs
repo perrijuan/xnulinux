@@ -549,6 +549,23 @@ fn linux64_scheduler_calls_resume_and_honor_idle_deadlines() {
 }
 
 #[test]
+fn linux64_disk_size_reports_no_attached_disk() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    for (id, address) in [(821, DATA), (995, DATA), (821, 0), (995, 0)] {
+        assert!(board.host.write_ram(DATA_PA, &33u64.to_le_bytes()));
+        board.cpu.pc = KPRINTF_RETURN - 4;
+        board.cpu.state.x[..3].copy_from_slice(&[id, address, 0]);
+        let stop = Execution::new(board.statistics.blocks + 100).until_stop(&mut board);
+        assert!(matches!(stop, End::Engine(Stop::Breakpoint(HOOK))));
+        assert_eq!(dispatch(&mut board, HOOK).unwrap(), Call::Returned);
+        assert_eq!(board.cpu.pc, KPRINTF_RETURN);
+        assert_eq!(board.cpu.state.x[0], 0);
+        assert_eq!(cell(&mut board), if address == 0 { 33 } else { 0 });
+    }
+}
+
+#[test]
 fn linux64_random_writes_only_to_writable_guest_ram() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);

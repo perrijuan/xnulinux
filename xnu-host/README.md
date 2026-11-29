@@ -185,5 +185,7 @@ página alocada pelo guest. Como no `xnu.ko`, é o XNU que resolve o
 fault e tenta novamente, sem mudar as proteções dos segmentos ou
 forçar a escrita no host. Com isso, o KC passou pela inicialização de
 rede, pelos autotestes do Skywalk e pela configuração da interface `lo0`.
+Sem disco anexado, as consultas de tamanho do disco e do RAM disk retornam
+zero, como no `xnu.ko`; o KC chega à espera pela mídia raiz.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.
