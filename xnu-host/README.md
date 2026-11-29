@@ -53,7 +53,9 @@ Use a imagem GPT/HFS+ e o `pd.conf` gerados pelo
 ```sh
 bash /caminho/para/mk-puredarwin-disk.sh pd-root.tar.gz pd.img > pd.conf
 cargo +1.99.1 run --locked --release -j2 -- \
-  --disk pd.img --disk-config pd.conf --blocks 80000000 --seconds 240 kc-free.bin
+  --disk pd.img --disk-config pd.conf \
+  --boot-args 'amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10' \
+  --blocks 80000000 --seconds 240 kc-free.bin
 ```
 
 `--disk-config` lê apenas `ROOT_UUID` e `BOOT_UUID` (não executa o
@@ -63,8 +65,9 @@ segundo preenche `boot-uuid` e `apfs-preboot-uuid`, como no script de boot.
 (`-v -noprogress` continua sendo o padrão); não é necessário escolher
 um número de disco quando o UUID da partição está em `pd.conf`.
 
-Por padrão, `--disk` abre a imagem somente para leitura. Para experimentar
-com a remontagem do root em escrita, faça uma cópia descartável
+Por padrão, `--disk` abre a imagem somente para leitura. O HFS+ pode
+precisar gravar no journal já na primeira montagem do root, antes mesmo
+da remontagem em escrita. Nesse caso, faça uma cópia descartável
 (`cp --reflink=auto --sparse=always pd.img pd-run.img`) e execute com
 `--disk pd-run.img --disk-rw`. A ABI de `XnuDisk` tem tamanho (821) e
 leitura/escrita (820), mas não um código separado de flush; o host
