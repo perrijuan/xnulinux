@@ -9,6 +9,8 @@ use stela_engine::{
 
 pub(crate) const CLOCK: u64 = 24_000_000;
 const MAX_CODE_BYTES: usize = 8 * 1024 * 1024;
+const CODE_ALIGN: usize = 8;
+const HOST_PAGE_BYTES: usize = 4096;
 
 pub(crate) fn native_target() -> TargetCpu {
     let host = TargetCpu::detect();
@@ -67,8 +69,8 @@ impl Mapping {
         (offset.checked_add(len)? <= self.len).then_some(offset)
     }
 
-    fn protect(&self, extra: libc::c_int) {
-        let result = unsafe { libc::mprotect(self.base.cast(), self.len, libc::PROT_READ | extra) };
+    fn protect_range(&self, start: usize, len: usize, prot: libc::c_int) {
+        let result = unsafe { libc::mprotect(self.base.add(start).cast(), len, prot) };
         assert_eq!(result, 0, "{}", io::Error::last_os_error());
     }
 
@@ -79,9 +81,14 @@ impl Mapping {
     }
 
     fn patch(&self, offset: usize, bytes: &[u8]) {
-        self.protect(libc::PROT_WRITE);
+        if bytes.is_empty() {
+            return;
+        }
+        let start = offset / HOST_PAGE_BYTES * HOST_PAGE_BYTES;
+        let len = offset + bytes.len() - start;
+        self.protect_range(start, len, libc::PROT_READ | libc::PROT_WRITE);
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(offset), bytes.len()) };
-        self.protect(libc::PROT_EXEC);
+        self.protect_range(start, len, libc::PROT_READ | libc::PROT_EXEC);
     }
 }
 
@@ -93,7 +100,8 @@ impl Drop for Mapping {
 
 pub(crate) struct PosixHost {
     ram: Mapping,
-    code: Vec<Mapping>,
+    code: Mapping,
+    code_extents: Vec<(usize, usize)>,
     code_bytes: usize,
     thunk: Mapping,
     runner: NativeRunner,
@@ -107,9 +115,12 @@ pub(crate) struct PosixHost {
 
 impl PosixHost {
     pub(crate) fn new(ram_base: u64, ram_bytes: usize) -> Result<Self> {
+        let code = Mapping::rw(None, MAX_CODE_BYTES)?;
+        code.protect_range(0, MAX_CODE_BYTES, libc::PROT_NONE);
         Ok(Self {
             ram: Mapping::rw(Some(ram_base), ram_bytes)?,
-            code: Vec::new(),
+            code,
+            code_extents: Vec::new(),
             code_bytes: 0,
             thunk: Mapping::executable(&pinned::entry())?,
             runner: NativeRunner::new(Vec::new())?,
@@ -127,12 +138,22 @@ impl PosixHost {
     }
 
     fn refresh_ranges(&mut self) {
-        self.runner.set_ranges(
-            self.code
-                .iter()
-                .map(|m| (m.address(), m.address() + m.len as u64))
-                .collect(),
-        );
+        let base = self.code.address();
+        let ranges = if self.code_bytes == 0 {
+            Vec::new()
+        } else {
+            vec![(base, base + self.code_bytes as u64)]
+        };
+        self.runner.set_ranges(ranges);
+    }
+
+    fn installed_offset(&self, code: NativeCode, len: usize) -> Option<usize> {
+        let start = self.code.offset(code.0 as u64, len)?;
+        let i = self
+            .code_extents
+            .partition_point(|&(offset, _)| offset <= start);
+        let &(_, end) = self.code_extents.get(i.checked_sub(1)?)?;
+        (start < end && start + len <= end).then_some(start)
     }
 }
 
@@ -155,36 +176,27 @@ impl Host for PosixHost {
     }
 
     fn install(&mut self, code: &[u8]) -> Result<NativeCode, InstallError> {
-        if self.code_bytes.saturating_add(code.len()) > MAX_CODE_BYTES {
+        let start = self.code_bytes.next_multiple_of(CODE_ALIGN);
+        let end = start.saturating_add(code.len());
+        if code.is_empty() || end > MAX_CODE_BYTES {
             return Err(InstallError::Full);
         }
-        let mapping = Mapping::executable(code).map_err(|_| InstallError::Full)?;
-        let entry = NativeCode(mapping.address() as usize);
-        self.code.push(mapping);
-        self.code_bytes += code.len();
+        self.code.patch(start, code);
+        self.code_extents.push((start, end));
+        self.code_bytes = end;
         self.refresh_ranges();
-        Ok(entry)
+        Ok(NativeCode(self.code.address() as usize + start))
     }
 
     fn patch(&mut self, code: NativeCode, bytes: &[u8]) {
-        let (mapping, offset) = self
-            .code
-            .iter()
-            .find_map(|mapping| {
-                mapping
-                    .offset(code.0 as u64, bytes.len())
-                    .map(|offset| (mapping, offset))
-            })
+        let offset = self
+            .installed_offset(code, bytes.len())
             .expect("patch outside live native image");
-        mapping.patch(offset, bytes);
+        self.code.patch(offset, bytes);
     }
 
     fn read_native(&mut self, code: NativeCode, out: &mut [u8]) -> bool {
-        if !self
-            .code
-            .iter()
-            .any(|m| m.offset(code.0 as u64, out.len()).is_some())
-        {
+        if self.installed_offset(code, out.len()).is_none() {
             return false;
         }
         out.copy_from_slice(unsafe { slice::from_raw_parts(code.0 as *const u8, out.len()) });
@@ -192,7 +204,11 @@ impl Host for PosixHost {
     }
 
     fn discard_code(&mut self) {
-        self.code.clear();
+        if self.code_bytes == 0 {
+            return;
+        }
+        self.code.protect_range(0, self.code_bytes, libc::PROT_NONE);
+        self.code_extents.clear();
         self.code_bytes = 0;
         self.refresh_ranges();
     }
@@ -238,4 +254,27 @@ impl Host for PosixHost {
             self.first_exception.get_or_insert(*event);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn code_arena_checks_live_extents_and_patches_across_pages() -> Result<()> {
+    let mut host = PosixHost::new(0x8_2000_0000, HOST_PAGE_BYTES)?;
+    let first = host.install(&vec![0x90; HOST_PAGE_BYTES + 1]).unwrap();
+    let second = host.install(&[0xc3]).unwrap();
+    assert_eq!(second.0 - first.0, HOST_PAGE_BYTES + CODE_ALIGN);
+    let across = NativeCode(first.0 + HOST_PAGE_BYTES - 1);
+    host.patch(across, &[0x66, 0x90]);
+    let mut word = [0; 2];
+    assert!(host.read_native(across, &mut word));
+    assert_eq!(word, [0x66, 0x90]);
+    assert!(!host.read_native(NativeCode(across.0 + 1), &mut word));
+    assert!(!host.read_native(NativeCode(second.0 - 1), &mut word[..1]));
+    assert!(host.read_native(second, &mut word[..1]));
+    assert_eq!(word[0], 0xc3);
+    host.discard_code();
+    assert!(!host.read_native(first, &mut word));
+    assert_eq!(host.install(&[0xc3]).unwrap(), first);
+    assert!(!host.read_native(second, &mut word[..1]));
+    Ok(())
 }

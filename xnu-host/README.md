@@ -94,14 +94,21 @@ de dados em série: usa o walker MMU do Stela, confere permissões e escreve
 ou lê o mesmo backing físico via `Host`. O caminho não guarda cache de
 tradução de dados; cada completação usa as tabelas e controles atuais.
 
-Isso cobre loads/stores inteiros comuns e pares, inclusive
-`ldnp`/`stnp`, e loads/stores SIMD de registradores, em EL1 e
-em RAM normal. Um acesso que cruza uma página valida as traduções antes
-de copiar. O fallback também cobre as atômicas LSE em uma página de
-RAM, incluindo CAS/CASP, com execução serial em um único PE. O CASP de
+Isso cobre loads/stores inteiros comuns, loads/stores SIMD com offset
+imediato ou em registrador e pares inteiros e SIMD (inclusive
+`ldnp`/`stnp`), em EL1 e em RAM normal. Um acesso que cruza uma página
+valida as traduções antes de copiar. O fallback também cobre as atômicas
+LSE em uma página de RAM, incluindo CAS/CASP, com execução serial em um
+único PE. O CASP de
 dois registradores de 64 bits exige CMPXCHG16B no host; o JIT só habilita
 essa instrução quando detecta suporte. Os loads e stores exclusivos usam
 o próprio monitor do Stela, inclusive para pares e `clrex`.
+
+Os blocos x86 traduzidos ficam em uma arena de 8 MiB, com páginas
+graváveis só durante a instalação ou atualização e executáveis no run.
+Assim a recuperação de sinais verifica uma única faixa de código, em vez
+de percorrer a lista de blocos. Isso reduz o custo no host, mas não evita
+o #PF de cada acesso alto.
 
 Não é um host MMU geral: o bootstrap baixo usa o mapeamento físico
 identidade. Não há suporte geral para VAs baixas não identidade,
@@ -163,5 +170,11 @@ de RAM, validando ambas antes de alterar dados. O perfil de boot informa
 blocos de 64 bytes para `DC ZVA`, o passo usado pelo `bzero` do XNU.
 Com isso, o k27 passou dos pânicos do alocador após as mensagens de
 versão do iBoot e chegou à inicialização de buffers do BSD.
+Com `/options` e o banco NVRAM em branco em `/chosen`, como no `xnu.ko`,
+o k27 também inicializou o IONVRAM e as threads de rede. O Mach-O
+avulso então parou em `aes_encrypt_key128`, chamado pelo TCP, com
+`g_crypto_funcs` nulo. O KC inclui o CoreCrypto e imprimiu que os
+autotestes passaram; a parada dele foi outra: falta de permissão para
+escrever durante a atualização do resumo dos kexts.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.
