@@ -26,6 +26,7 @@ use crate::{
 
 const RAM_BASE: u64 = 0x8_0000_0000;
 const RAM_BYTES: usize = 128 * 1024 * 1024;
+const BOOT_MPIDR: u64 = 0x8000_0000;
 const PAGE: u64 = 0x4000;
 const MSR: u32 = 0xd510_109f;
 const PACIBSP: u32 = 0xd503_237f;
@@ -124,11 +125,7 @@ fn load_image(
     Ok(())
 }
 
-fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> Result<(u64, u64)> {
-    let next = (load + image.image_bytes()).next_multiple_of(PAGE);
-    let args = next;
-    let adt = args + PAGE;
-    let stack = adt + 2 * PAGE;
+fn boot_device_tree() -> Result<DeviceTree> {
     let mut tree = DeviceTree {
         root: Node::named("device-tree")?,
     };
@@ -136,13 +133,12 @@ fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> 
     tree.ensure_child("/chosen", "memory-map")?;
     tree.ensure_child("/", "cpus")?;
     tree.ensure_child("/cpus", "cpu0")?;
-    tree.set_property("/cpus/cpu0", "state", b"running\0".to_vec())?;
-    tree.set_property("/cpus/cpu0", "reg", 0u32.to_le_bytes().to_vec())?;
-    tree.set_property(
-        "/cpus/cpu0",
-        "timebase-frequency",
-        CLOCK.to_le_bytes().to_vec(),
-    )?;
+    let cpu = tree.node_mut("/cpus/cpu0").unwrap();
+    cpu.set_property("compatible", b"xnulinux,cpu\0".to_vec())?;
+    cpu.set_property("state", b"running\0".to_vec())?;
+    cpu.set_property("reg", ((BOOT_MPIDR & 0xffff) as u32).to_le_bytes().to_vec())?;
+    cpu.set_property("timebase-frequency", CLOCK.to_le_bytes().to_vec())?;
+    cpu.set_property("cluster-type", u32::from(b'P').to_le_bytes().to_vec())?;
     tree.ensure_child("/", "arm-io")?;
     tree.set_property("/arm-io", "device_type", b"linux64-io\0".to_vec())?;
     tree.set_property(
@@ -153,7 +149,35 @@ fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> 
             .flat_map(u64::to_le_bytes)
             .collect(),
     )?;
-    let tree = tree.serialize();
+    Ok(tree)
+}
+
+#[cfg(test)]
+#[test]
+fn boot_adt_describes_one_linux64_performance_core() {
+    let tree = DeviceTree::parse(&boot_device_tree().unwrap().serialize()).unwrap();
+    let cpus = tree.node("/cpus").unwrap();
+    assert_eq!(cpus.children.len(), 1);
+    let cpu = cpus.child("cpu0").unwrap();
+    assert_eq!(cpu.property("reg").unwrap().as_u32(), Some(0));
+    assert_eq!(cpu.property("cluster-type").unwrap().as_u32(), Some(80));
+    assert_eq!(
+        cpu.property("timebase-frequency").unwrap().as_u64(),
+        Some(CLOCK)
+    );
+    assert_eq!(cpu.property("state").unwrap().as_str(), Some("running"));
+    assert_eq!(
+        cpu.property("compatible").unwrap().as_str(),
+        Some("xnulinux,cpu")
+    );
+    assert!(cpu.property("device_type").is_none());
+}
+
+fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> Result<(u64, u64)> {
+    let args = (load + image.image_bytes()).next_multiple_of(PAGE);
+    let adt = args + PAGE;
+    let stack = adt + 2 * PAGE;
+    let tree = boot_device_tree()?.serialize();
     let args_bytes = boot_args::encode(&BootArgs {
         revision: boot_args::REVISION,
         version: boot_args::VERSION,
@@ -222,10 +246,10 @@ pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -
         name: "bounded XNU smoke, one Apple M2 PE",
         chip,
         counter_frequency: CLOCK,
-        fixed: vec![(MPIDR_EL1, 0x8000_0000)],
+        fixed: vec![(MPIDR_EL1, BOOT_MPIDR)],
         processors: vec![Identity {
             midr: 0x611f_0320,
-            mpidr: 0x8000_0000,
+            mpidr: BOOT_MPIDR,
             clock: None,
             caches: None,
         }],

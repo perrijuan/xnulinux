@@ -119,9 +119,10 @@ testadas de `kernel-k27.macho` e `kc-free.bin` geraram
 `HOOK abi=5 pc=0xfffffff00ab27ca8`, que é um diagnóstico do host, não
 uma mensagem do guest.
 
-A árvore de dispositivos mínima agora descreve a CPU em execução,
-a frequência do contador e o intervalo de `arm-io` que o bootstrap
-espera. Com `--blocks 5000000 --seconds 90`, ambas as imagens passaram
+A árvore de dispositivos descreve um único núcleo de desempenho
+(`cluster-type = 'P'`), com `reg` igual ao Aff1:Aff0 do MPIDR,
+`compatible = "xnulinux,cpu"`, a frequência do contador e o intervalo
+de `arm-io` que o bootstrap espera. Com orçamento ampliado, ambas as imagens passaram
 da atômica LSE em `lck_grp_reference` e produziram a primeira mensagem
 do guest no log:
 
@@ -130,7 +131,9 @@ KPRINTF: do_cacheid() - 32 bytes Unknown cache (I:16 D:16 (separate)), 1-way ass
 ```
 
 O k27 parou com falha de tradução lendo a VA `0xfffffff35c4d5bd0`
-em `psets_create_for_cluster` (PC `0xfffffff009dfe344`). O KC emitiu
-`PANIC: Unexpected cluster type 0 @processor.c:1998` e parou no hostcall.
+em `psets_create_for_cluster` (PC `0xfffffff009dfe344`). O KC passou
+do panic de tipo de cluster e imprimiu
+`[processor_init] processor 0 belongs to processor set 0 of type 1`
+antes de parar em um store-release (`stlr`) em VA alta.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.
