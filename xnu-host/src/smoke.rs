@@ -341,16 +341,18 @@ fn lower_address_fault_reaches_xnu_before_indexed_store_writes_back() {
     });
     assert_eq!(board.cpu.state.x[0], far);
     assert_eq!(board.cpu.state.x[1], 0x9600_0045);
+    assert!(board.cpu.pstate.pan);
 
     for (slot, desc) in [
         (root, (root + 0x1000) | 3),
         (root + 0x1000, (root + 0x2000) | 3),
-        (root + 0x2008, DATA_PA | AF | XN | 3),
+        (root + 0x2008, DATA_PA | AF | XN | (1 << 6) | 3),
     ] {
         assert!(board.host.write_ram(slot, &desc.to_le_bytes()));
     }
     board.cpu.state.x[0] = 0;
     assert!(retry_fault(&mut board, fault).is_none());
+    assert!(!board.cpu.pstate.pan);
     assert_eq!(board.cpu.state.x[1], far);
     board.set_breakpoints(&[VA + 4]);
     assert!(matches!(

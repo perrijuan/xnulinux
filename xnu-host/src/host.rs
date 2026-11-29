@@ -152,6 +152,12 @@ impl PosixHost {
         self.ram.offset(pa, bytes).is_some()
     }
 
+    pub(crate) fn set_requester(&mut self, requester: mmu::Requester) {
+        if let Some(regime) = &mut self.regime {
+            regime.requester = requester;
+        }
+    }
+
     fn refresh_ranges(&mut self) {
         let base = self.code.address();
         let ranges = if self.code_bytes == 0 {

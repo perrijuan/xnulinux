@@ -94,6 +94,7 @@ pub(crate) fn prepare_fault(
     pstate.pan = true;
     pstate.btype = 0;
     board.cpu.set_pstate(pstate);
+    board.host.set_requester(board.cpu.requester());
     board.cpu.state.nzcv = nzcv;
     let fault = DeferredFault {
         state: board.cpu.state.clone(),
@@ -114,6 +115,7 @@ pub(crate) fn retry_fault(board: &mut Board, fault: DeferredFault) -> Option<Str
     board.cpu.state = fault.state;
     let (pstate, nzcv) = exception::restore(board.cpu.pstate, fault.spsr, false, board.cpu.mte());
     board.cpu.set_pstate(pstate);
+    board.host.set_requester(board.cpu.requester());
     board.cpu.state.nzcv = nzcv;
     board.cpu.pc = fault.pc;
     (result != 0).then(|| {
