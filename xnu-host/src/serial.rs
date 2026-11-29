@@ -11,8 +11,9 @@ use stela_compiler::{
     },
 };
 use stela_engine::machine::{
-    Cpu, Host, Machine, NoDevices, RequirementKind, Stop,
-    engine::RunBudget,
+    Cpu, Exception, Host, Machine, NoDevices, RequirementKind, Stop,
+    engine::{Event, RunBudget},
+    exception::Class,
     mmu::{
         self, Access, MemoryType, Outcome, TableMemory,
         alignment::{Kind, MemoryCheck, Shape},
@@ -47,6 +48,7 @@ pub(crate) struct Execution {
     deadline: Instant,
     limit: u64,
     pub completions: u64,
+    pub fetch_aborts: u64,
 }
 
 impl Execution {
@@ -60,6 +62,7 @@ impl Execution {
             deadline: Instant::now() + timeout,
             limit,
             completions: 0,
+            fetch_aborts: 0,
         }
     }
 
@@ -122,6 +125,7 @@ impl Execution {
             };
             match complete(board, fault, write) {
                 Ok(true) => self.completions += 1,
+                Ok(false) if take_el0_fetch_abort(board) => self.fetch_aborts += 1,
                 Ok(false) => return Ok(End::Engine(stop)),
                 Err((address, outcome)) => return Ok(End::Data { address, outcome }),
             }
@@ -316,6 +320,57 @@ fn retire_data(cpu: &mut Cpu) {
     cpu.retired += 1;
 }
 
+pub(crate) fn fetch_word(board: &mut Board, pc: u64) -> Result<Option<u32>, mmu::Fault> {
+    if !pc.is_multiple_of(4) || !board.host.fetch_permitted(pc) {
+        return Ok(None);
+    }
+    let controls = board.cpu.controls(board.cpu.regime());
+    let requester = board.cpu.requester();
+    let physical = match mmu::translate(&controls, pc, Access::Execute, requester, &mut board.host)
+    {
+        Outcome::Mapped(translation) => translation.physical,
+        Outcome::Fault(fault) => return Err(fault),
+        _ => return Ok(None),
+    };
+    let mut bytes = [0; 4];
+    Ok(board
+        .host
+        .read_ram(physical, &mut bytes)
+        .then(|| u32::from_le_bytes(bytes)))
+}
+
+fn take_el0_fetch_abort(board: &mut Board) -> bool {
+    let pstate = board.cpu.pstate;
+    if pstate.el != 0 || pstate.guarded || pstate.ss || pstate.pacm || board.cpu.route() != 1 {
+        return false;
+    }
+    let pc = board.cpu.pc;
+    let Err(fault) = fetch_word(board, pc) else {
+        return false;
+    };
+    if fault.kind != mmu::FaultKind::AccessFlag || fault.second_stage.is_some() {
+        return false;
+    }
+    let mut exception = Exception::synchronous(
+        Class::InstructionAbortLower,
+        fault.instruction_syndrome(),
+        pc,
+    );
+    exception.fault_address = Some(pc);
+    board.cpu.take(exception);
+    board.host.set_requester(board.cpu.requester());
+    board.statistics.exceptions += 1;
+    board.host.report(&Event::Exception {
+        vector: exception.vector,
+        from_el: pstate.el,
+        from_guarded: pstate.guarded,
+        syndrome: exception.syndrome,
+        return_address: pc,
+        fault_address: Some(pc),
+    });
+    true
+}
+
 fn complete_structure(
     board: &mut Board,
     fault: u64,
@@ -448,11 +503,10 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
     {
         return Ok(false);
     }
-    let mut word = [0; 4];
-    if !board.read_virtual(pc, &mut word) {
+    let Ok(Some(word)) = fetch_word(board, pc) else {
         return Ok(false);
-    }
-    let Ok(inst) = Decoder.lift(GuestAddress(pc), u32::from_le_bytes(word)) else {
+    };
+    let Ok(inst) = Decoder.lift(GuestAddress(pc), word) else {
         return Ok(false);
     };
     if let Operation::Atomic(op) = inst.operation {

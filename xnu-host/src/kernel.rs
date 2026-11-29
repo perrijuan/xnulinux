@@ -34,7 +34,7 @@ use crate::{
     disk::Disk,
     host::{CLOCK, PosixHost, native_target},
     rebase,
-    serial::{Board, End, Execution},
+    serial::{Board, End, Execution, fetch_word},
 };
 
 const RAM_BASE: u64 = 0x8_0000_0000;
@@ -785,18 +785,14 @@ pub fn run(
         break end.to_string();
     };
     println!("serial_data_completions={}", run.completions);
+    println!("serial_instruction_access_flag_aborts={}", run.fetch_aborts);
     println!("xnu_kernel_faults_recovered={recovered_faults}");
     let pc = machine.cpu.pc;
     let pc_as_va = pc
         .checked_sub(load)
         .filter(|offset| *offset < image.image_bytes())
         .map_or(pc, |offset| image.vm_base + offset);
-    let mut instruction = [0; 4];
-    let word = if machine.read_virtual(pc, &mut instruction) {
-        Some(u32::from_le_bytes(instruction))
-    } else {
-        None
-    };
+    let word = fetch_word(&mut machine, pc).ok().flatten();
     println!(
         "stop={stop} pc={pc:#x} linked_va={pc_as_va:#x} word={} el={} retired={} blocks={} native_runs={} exceptions={}",
         word.map_or("unavailable".to_owned(), |word| format!("{word:#010x}")),

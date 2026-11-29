@@ -431,6 +431,106 @@ fn el0_stack_pair_respects_user_write_permissions() {
 }
 
 #[test]
+fn el0_data_fallback_fetches_execute_only_instructions() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let root = RAM + 0x9000;
+    let mut board = fixture_with_ttbr0(false, root);
+    for (slot, desc) in [
+        (root, (root + 0x1000) | 3),
+        (root + 0x1000, (root + 0x2000) | 3),
+        (root + 0x2008, CODE_PA | AF | 3),
+        (root + 0x2010, DATA_PA | AF | XN | (1 << 6) | 3),
+    ] {
+        assert!(board.host.write_ram(slot, &desc.to_le_bytes()));
+    }
+    let instruction = 0xa9bf03e1u32; // stp x1, x0, [sp, #-16]!
+    assert!(board.host.write_ram(CODE_PA, &instruction.to_le_bytes()));
+    board.cpu.set_pstate(Pstate {
+        sp: false,
+        el: 0,
+        ..board.cpu.pstate
+    });
+    board.cpu.pc = 0x1000;
+    board.cpu.state.sp = 0x2010;
+    board.cpu.state.x[1] = 123;
+    assert!(!board.read_virtual(0x1000, &mut [0; 4]));
+    assert!(crate::serial::fetch_word(&mut board, 0x2000).is_err());
+    board.set_breakpoints(&[0x1004]);
+    let mut run = Execution::new(100);
+    assert!(matches!(
+        run.until_stop(&mut board),
+        End::Engine(Stop::Breakpoint(0x1004))
+    ));
+    assert_eq!(run.completions, 1);
+    assert_eq!(board.cpu.state.sp, 0x2000);
+    assert_eq!(cell(&mut board), 123);
+}
+
+#[test]
+fn el0_fallback_vectors_when_a_cached_instruction_loses_its_access_flag() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let root = RAM + 0x9000;
+    let leaf = root + 0x2008;
+    let code = CODE_PA | (1 << 6) | RO | 3;
+    let mut board = fixture_with_ttbr0(false, root);
+    for (slot, desc) in [
+        (root, (root + 0x1000) | 3),
+        (root + 0x1000, (root + 0x2000) | 3),
+        (leaf, code | AF),
+        (root + 0x2010, DATA_PA | AF | XN | (1 << 6) | 3),
+    ] {
+        assert!(board.host.write_ram(slot, &desc.to_le_bytes()));
+    }
+    for (pa, word) in [
+        (CODE_PA, 0xd503201fu32),                    // nop
+        (CODE_PA + 4, 0xa9bf03e1),                   // stp x1, x0, [sp, #-16]!
+        (CODE_PA + (VBAR + 0x400 - VA), 0xd69f03e0), // eret
+    ] {
+        assert!(board.host.write_ram(pa, &word.to_le_bytes()));
+    }
+    board.cpu.set_pstate(Pstate {
+        sp: false,
+        el: 0,
+        ..board.cpu.pstate
+    });
+    board.cpu.pc = 0x1000;
+    board.cpu.state.sp = 0x2010;
+    board.cpu.state.x[1] = 123;
+    let vector = VBAR + 0x400;
+    board.set_breakpoints(&[0x1004, vector]);
+    let mut run = Execution::new(100);
+    assert!(matches!(
+        run.until_stop(&mut board),
+        End::Engine(Stop::Breakpoint(0x1004))
+    ));
+
+    assert!(board.host.write_ram(leaf, &code.to_le_bytes()));
+    board.set_breakpoints(&[vector, 0x1008]);
+    let end = run.until_stop(&mut board);
+    assert!(
+        matches!(end, End::Engine(Stop::Breakpoint(pc)) if pc == vector),
+        "{end:?}"
+    );
+    assert_eq!(run.fetch_aborts, 1);
+    assert_eq!(run.completions, 0);
+    assert_eq!(board.cpu.read(Register::ESR_EL1), 0x8200000b);
+    assert_eq!(board.cpu.read(Register::FAR_EL1), 0x1004);
+    assert_eq!(board.cpu.read(Register::ELR_EL1), 0x1004);
+    assert_eq!(board.cpu.sp(0), 0x2010);
+    assert_eq!(cell(&mut board), 33);
+
+    assert!(board.host.write_ram(leaf, &(code | AF).to_le_bytes()));
+    board.set_breakpoints(&[0x1008]);
+    assert!(matches!(
+        run.until_stop(&mut board),
+        End::Engine(Stop::Breakpoint(0x1008))
+    ));
+    assert_eq!(run.completions, 1);
+    assert_eq!(board.cpu.state.sp, 0x2000);
+    assert_eq!(cell(&mut board), 123);
+}
+
+#[test]
 fn ttbr1_simd_store_and_load() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);
