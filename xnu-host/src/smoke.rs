@@ -385,6 +385,52 @@ fn hosted_el0_entry_can_save_and_restore_the_user_stack() {
 }
 
 #[test]
+fn el0_stack_pair_respects_user_write_permissions() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let root = RAM + 0x9000;
+    let mut board = fixture_with_ttbr0(false, root);
+    let user = 1 << 6;
+    for (slot, desc) in [
+        (root, (root + 0x1000) | 3),
+        (root + 0x1000, (root + 0x2000) | 3),
+        (root + 0x2008, CODE_PA | AF | RO | user | 3),
+        (root + 0x2010, DATA_PA | AF | XN | user | 3),
+        (root + 0x2018, DATA_PA | AF | XN | user | RO | 3),
+    ] {
+        assert!(board.host.write_ram(slot, &desc.to_le_bytes()));
+    }
+    assert!(board.host.write_ram(CODE_PA, &0xa9bf03e1u32.to_le_bytes())); // stp x1, x0, [sp, #-16]!
+    board.cpu.set_pstate(Pstate {
+        sp: false,
+        el: 0,
+        ..board.cpu.pstate
+    });
+    board.cpu.pc = 0x1000;
+    board.cpu.state.sp = 0x2010;
+    board.cpu.state.x[1] = 123;
+    board.set_breakpoints(&[0x1004, VBAR + 0x400]);
+    let mut run = Execution::new(100);
+    assert!(matches!(
+        run.until_stop(&mut board),
+        End::Engine(Stop::Breakpoint(0x1004))
+    ));
+    assert_eq!(run.completions, 1);
+    assert_eq!(board.cpu.state.sp, 0x2000);
+    assert_eq!(cell(&mut board), 123);
+
+    board.cpu.pc = 0x1000;
+    board.cpu.state.sp = 0x3010;
+    board.cpu.state.x[1] = 456;
+    assert!(matches!(
+        run.until_stop(&mut board),
+        End::Engine(Stop::Breakpoint(pc)) if pc == VBAR + 0x400
+    ));
+    assert_eq!(run.completions, 1);
+    assert_eq!(board.cpu.sp(0), 0x3010);
+    assert_eq!(cell(&mut board), 123);
+}
+
+#[test]
 fn ttbr1_simd_store_and_load() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);

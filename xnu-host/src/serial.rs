@@ -189,6 +189,11 @@ fn indexed_offset(cpu: &Cpu, index: Register, extend: IndexExtend, shift: u8) ->
 
 type Completion = Result<bool, (u64, Outcome)>;
 
+fn misaligned_sp(cpu: &Cpu, sctlr: u64, base: Register, address: u64) -> bool {
+    let sa = if cpu.pstate.el == 0 { 1 << 4 } else { 1 << 3 };
+    base == Register::Sp && sctlr & sa != 0 && !address.is_multiple_of(16)
+}
+
 fn serial_address(
     board: &mut Board,
     base: Register,
@@ -198,9 +203,7 @@ fn serial_address(
 ) -> Result<Option<u64>, (u64, Outcome)> {
     let address = read(&board.cpu, base);
     let controls = board.cpu.controls(board.cpu.regime());
-    if address != fault
-        || (base == Register::Sp && controls.sctlr & (1 << 3) != 0 && !address.is_multiple_of(16))
-    {
+    if address != fault || misaligned_sp(&board.cpu, controls.sctlr, base, address) {
         return Ok(None);
     }
     let requester = board.cpu.requester();
@@ -337,7 +340,7 @@ fn complete_structure(
     };
     let access = if store { Access::Write } else { Access::Read };
     let controls = board.cpu.controls(board.cpu.regime());
-    if op.base == Register::Sp && controls.sctlr & (1 << 3) != 0 && !base.is_multiple_of(16) {
+    if misaligned_sp(&board.cpu, controls.sctlr, op.base, base) {
         return Ok(false);
     }
     let first = size.min((PAGE - base % PAGE) as usize);
@@ -431,9 +434,15 @@ fn complete_structure(
 fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
     let pc = board.cpu.pc;
     let controls = board.cpu.controls(board.cpu.regime());
-    if board.cpu.pstate.el != 1
+    let endian = if board.cpu.pstate.el == 0 {
+        1 << 24
+    } else {
+        1 << 25
+    };
+    if board.cpu.pstate.el > 1
+        || controls.regime != mmu::Regime::El10
         || controls.sctlr & 1 == 0
-        || controls.sctlr & (1 << 25) != 0
+        || controls.sctlr & endian != 0
         || board.cpu.pstate.ss
         || board.cpu.pstate.pacm
     {
@@ -641,7 +650,7 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
         || store != failed_write
         || !matches!(bytes, 1 | 2 | 4 | 8 | 16)
         || (mode != AddressMode::Offset && regs[..count].contains(&Data::Int(base)))
-        || (base == Register::Sp && controls.sctlr & (1 << 3) != 0 && !original.is_multiple_of(16))
+        || misaligned_sp(&board.cpu, controls.sctlr, base, original)
         || (!store && count == 2 && regs[0] == regs[1])
     {
         return Ok(false);

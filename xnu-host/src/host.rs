@@ -179,7 +179,7 @@ impl PosixHost {
 
     fn guest_fault(&mut self, address: u64, write: bool) -> Option<FaultCause> {
         let regime = self.regime?;
-        if regime.requester.el != 1
+        if regime.requester.el > 1
             || regime.controls.regime != mmu::Regime::El10
             || regime.controls.sctlr & 1 == 0
             || regime.controls.stage2
