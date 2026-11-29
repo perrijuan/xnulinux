@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -15,6 +15,7 @@ const LIVE: &str = "/mnt/c/Users/perri/xnulinux-emu/live";
 const LOG: &str = "xnu-host-console.log";
 const STATE: &str = "xnu-host-state.json";
 const MAX_CONSOLE_LINE: usize = 4096;
+const STATE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Console {
     log: File,
@@ -22,6 +23,7 @@ pub struct Console {
     kernel: String,
     last: Option<String>,
     pending: Vec<u8>,
+    last_state_write: Instant,
 }
 
 impl Console {
@@ -51,6 +53,7 @@ impl Console {
             kernel: kernel.to_owned(),
             last: None,
             pending: Vec::new(),
+            last_state_write: Instant::now(),
         };
         this.host_line(&format!("START ts={} kernel={:?}", timestamp(), kernel))?;
         this.state("starting", None, None)?;
@@ -149,11 +152,14 @@ impl Console {
     }
 
     pub(crate) fn state(
-        &self,
+        &mut self,
         phase: &str,
         board: Option<&Board>,
         reason: Option<&str>,
     ) -> Result<()> {
+        if phase == "running" && self.last_state_write.elapsed() < STATE_INTERVAL {
+            return Ok(());
+        }
         let value = json!({
             "ts": timestamp(),
             "phase": phase,
@@ -183,7 +189,9 @@ impl Console {
         if result.is_err() {
             let _ = fs::remove_file(temp);
         }
-        result.with_context(|| format!("publish state {}", self.state.display()))
+        result.with_context(|| format!("publish state {}", self.state.display()))?;
+        self.last_state_write = Instant::now();
+        Ok(())
     }
 
     pub fn startup_error(&mut self, error: &anyhow::Error) -> Result<()> {
@@ -199,4 +207,32 @@ fn timestamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_updates_are_throttled_but_stop_is_immediate() -> Result<()> {
+        let dir = env::temp_dir().join(format!("xnu-host-state-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut console = Console::open(Some(dir.join("custom.log")), "test")?;
+        let state = dir.join(STATE);
+        let phase = || -> Result<String> {
+            let value: serde_json::Value = serde_json::from_slice(&fs::read(&state)?)?;
+            Ok(value["phase"].as_str().unwrap().to_owned())
+        };
+        console.state("running", None, None)?;
+        assert_eq!(phase()?, "starting");
+        console.last_state_write -= STATE_INTERVAL;
+        console.state("running", None, None)?;
+        assert_eq!(phase()?, "running");
+        console.state("running", None, Some("not published"))?;
+        assert!(!fs::read_to_string(&state)?.contains("not published"));
+        console.state("stopped", None, Some("done"))?;
+        assert_eq!(phase()?, "stopped");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

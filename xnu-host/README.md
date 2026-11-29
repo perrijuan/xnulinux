@@ -63,9 +63,9 @@ completar uma linha iniciada em uma chamada anterior; prompts e o trecho
 pendente no fim do run também são publicados. O log é exclusivo da
 saída de console e do ciclo de vida, não um dump de todos os diagnósticos.
 
-`xnu-host-state.json`, ao lado do log, é substituído por rename
-atômico no início, durante a execução (aproximadamente uma vez por segundo
-e após chamadas de console) e na parada. Campos:
+`xnu-host-state.json` fica ao lado do log, inclusive com `--console-log`.
+É substituído por rename atômico no início, no máximo uma vez por segundo
+durante a execução, e na parada. Campos:
 
 | Campo | Formato |
 |---|---|
