@@ -250,6 +250,50 @@ fn ttbr1_structure_accesses_interleave_lanes_and_update_base() {
 }
 
 #[test]
+fn ttbr1_structure_accesses_cross_a_page_without_partial_stores() {
+    use stela_engine::machine::mmu::{FaultKind, Outcome};
+
+    let _ram = TEST_RAM.lock().unwrap();
+    let next = DATA + 4096;
+    let descriptor = RAM + 0x2000 + ((next >> 12) & 511) * 8;
+    for readonly in [false, true] {
+        let mut board = fixture(false);
+        let flags = if readonly { RO } else { 0 };
+        assert!(board.host.write_ram(
+            descriptor,
+            &(NEXT_DATA_PA | AF | XN | flags | 3).to_le_bytes()
+        ));
+        board.cpu.registers.set_raw(Register::CPACR_EL1, 0, 3 << 20);
+        board.cpu.state.x[10] = next - 8;
+        board.cpu.state.v[0] = [1, 2];
+        board.cpu.state.v[1] = [3, 4];
+        if readonly {
+            assert!(board.host.write_ram(CODE_PA, &0x4c008d40u32.to_le_bytes()));
+            let stop = Execution::new(100).until_stop(&mut board);
+            assert!(
+                matches!(stop, End::Data { address, outcome: Outcome::Fault(f) }
+                    if address == next && f.kind == FaultKind::Permission),
+                "{stop:?}"
+            );
+            let mut bytes = [0; 8];
+            assert!(board.read_physical(DATA_PA + 4088, &mut bytes));
+            assert_eq!(bytes, [0; 8]);
+        } else {
+            let run = run_words(&mut board, &[0x4c008d40, 0x4c408d42]);
+            assert_eq!(run.completions, 2);
+            let mut bytes = [0; 32];
+            assert!(board.read_physical(DATA_PA + 4088, &mut bytes[..8]));
+            assert!(board.read_physical(NEXT_DATA_PA, &mut bytes[8..]));
+            assert_eq!(
+                bytes.as_slice(),
+                [1u64, 3, 2, 4].map(u64::to_le_bytes).as_flattened()
+            );
+            assert_eq!(&board.cpu.state.v[2..4], &[[1, 2], [3, 4]]);
+        }
+    }
+}
+
+#[test]
 fn ttbr1_load_literals_from_guest_text() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);

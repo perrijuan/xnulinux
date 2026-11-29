@@ -316,7 +316,6 @@ fn complete_structure(
     let store = op.direction == Direction::Store;
     let base = read(&board.cpu, op.base);
     if store != failed_write
-        || size as u64 > PAGE - base % PAGE
         || fault
             .checked_sub(base)
             .is_none_or(|offset| offset >= size as u64)
@@ -329,15 +328,51 @@ fn complete_structure(
         pair: false,
     };
     let access = if store { Access::Write } else { Access::Read };
-    let Some(pa) = serial_address(board, op.base, base, access, shape)? else {
+    let controls = board.cpu.controls(board.cpu.regime());
+    if op.base == Register::Sp && controls.sctlr & (1 << 3) != 0 && !base.is_multiple_of(16) {
         return Ok(false);
-    };
-    if !board.host.contains(pa, size) {
-        return Ok(false);
+    }
+    let first = size.min((PAGE - base % PAGE) as usize);
+    let mut physical = [(0, 0); 2];
+    for (span, (offset, length)) in physical.iter_mut().zip([(0, first), (first, size - first)]) {
+        if length == 0 {
+            break;
+        }
+        let Some(va) = base.checked_add(offset as u64) else {
+            return Ok(false);
+        };
+        let requester = board.cpu.requester();
+        let outcome = if offset == 0 {
+            mmu::translate_checked(&controls, va, access, requester, shape, &mut board.host)
+        } else {
+            let element = va - (offset % usize::from(op.element_bytes)) as u64;
+            mmu::translate_checked_part(
+                &controls,
+                va,
+                access,
+                requester,
+                MemoryCheck::new(shape, element),
+                &mut board.host,
+            )
+        };
+        match outcome {
+            Outcome::Mapped(t)
+                if t.memory == MemoryType::Normal
+                    && t.attributes != mmu::attributes::TAGGED
+                    && board.host.contains(t.physical, length) =>
+            {
+                *span = (t.physical, length);
+            }
+            Outcome::Mapped(_) => return Ok(false),
+            _ => return Err((va, outcome)),
+        }
     }
     let mut data = [0; 64];
     if !store {
-        assert!(board.host.read_ram(pa, &mut data[..size]));
+        assert!(board.host.read_ram(physical[0].0, &mut data[..first]));
+        if first != size {
+            assert!(board.host.read_ram(physical[1].0, &mut data[first..size]));
+        }
     }
     let len = usize::from(op.element_bytes);
     for access in op.accesses() {
@@ -371,7 +406,10 @@ fn complete_structure(
         }
     }
     if store {
-        assert!(board.host.write_ram(pa, &data[..size]));
+        assert!(board.host.write_ram(physical[0].0, &data[..first]));
+        if first != size {
+            assert!(board.host.write_ram(physical[1].0, &data[first..size]));
+        }
     }
     let displacement = match op.post_index {
         PostIndex::None => return Ok(true),
