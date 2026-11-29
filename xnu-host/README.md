@@ -142,7 +142,8 @@ TTBR1 do guest, sem alterar TTBR0. Com o nó `/defaults` e o suporte aos
 loads acquire em VA alta, as duas imagens chegaram a
 `KPRINTF: kprintf initialized` e `KPRINTF: kernel_bootstrap: vm_mem_bootstrap`.
 O boot não encontrou o controlador de interrupções nem a interface de
-debug da CPU, mas avançou até parar em um store vetorial em VA alta
-(PC guest `0xfffffff00a73897c`, instrução `0x4c9f8dc0`).
+debug da CPU, mas o fallback para acessos vetoriais estruturados em uma
+página permitiu avançar até `kernel_bootstrap: zalloc` e `zone_init`.
+As duas imagens pararam em `0xfffffff009de3060` (instrução `0x99008008`).
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.

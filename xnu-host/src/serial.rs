@@ -298,6 +298,83 @@ fn retire_data(cpu: &mut Cpu) {
     cpu.retired += 1;
 }
 
+fn complete_structure(
+    board: &mut Board,
+    fault: u64,
+    failed_write: bool,
+    op: simd::structure_memory::Operand,
+) -> Completion {
+    use simd::structure_memory::{Direction, LoadCommit, PostIndex};
+    let size = usize::from(op.transferred_bytes());
+    let store = op.direction == Direction::Store;
+    let base = read(&board.cpu, op.base);
+    if store != failed_write
+        || size as u64 > PAGE - base % PAGE
+        || fault
+            .checked_sub(base)
+            .is_none_or(|offset| offset >= size as u64)
+    {
+        return Ok(false);
+    }
+    let shape = Shape {
+        kind: Kind::Plain,
+        bytes: u64::from(op.element_bytes),
+        pair: false,
+    };
+    let access = if store { Access::Write } else { Access::Read };
+    let Some(pa) = serial_address(board, op.base, base, access, shape)? else {
+        return Ok(false);
+    };
+    if !board.host.contains(pa, size) {
+        return Ok(false);
+    }
+    let mut data = [0; 64];
+    if !store {
+        assert!(board.host.read_ram(pa, &mut data[..size]));
+    }
+    let len = usize::from(op.element_bytes);
+    for access in op.accesses() {
+        let vector_reg = &mut board.cpu.state.v[usize::from(access.vector)];
+        let [lo, hi] = *vector_reg;
+        let mut vector = (u128::from(lo) | (u128::from(hi) << 64)).to_le_bytes();
+        let offset = usize::from(access.byte_offset);
+        let element = &mut data[offset..offset + len];
+        match access.commit {
+            LoadCommit::Lane { index, clear_upper } => {
+                let lane = usize::from(index) * len;
+                if store {
+                    element.copy_from_slice(&vector[lane..lane + len]);
+                } else {
+                    vector[lane..lane + len].copy_from_slice(element);
+                    if clear_upper {
+                        vector[8..].fill(0);
+                    }
+                }
+            }
+            LoadCommit::Replicate { vector_bytes } => {
+                vector.fill(0);
+                for lane in vector[..usize::from(vector_bytes)].chunks_exact_mut(len) {
+                    lane.copy_from_slice(element);
+                }
+            }
+        }
+        if !store {
+            let value = u128::from_le_bytes(vector);
+            *vector_reg = [value as u64, (value >> 64) as u64];
+        }
+    }
+    if store {
+        assert!(board.host.write_ram(pa, &data[..size]));
+    }
+    let displacement = match op.post_index {
+        PostIndex::None => return Ok(true),
+        PostIndex::TransferredBytes => size as u64,
+        PostIndex::Register(index) => read(&board.cpu, Register::X(index)),
+    };
+    write(&mut board.cpu, op.base, base.wrapping_add(displacement));
+    Ok(true)
+}
+
 fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
     let pc = board.cpu.pc;
     let controls = board.cpu.controls(board.cpu.regime());
@@ -322,6 +399,13 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
             retire_data(&mut board.cpu);
         }
         return Ok(completed);
+    }
+    if let Operation::Simd(simd::Operand::StructureMemory(op)) = inst.operation {
+        if !complete_structure(board, fault, failed_write, op)? {
+            return Ok(false);
+        }
+        retire_data(&mut board.cpu);
+        return Ok(true);
     }
     let (transfer, bytes, regs, count, base, displacement, mode) = match inst.operation {
         Operation::Literal(op) => {

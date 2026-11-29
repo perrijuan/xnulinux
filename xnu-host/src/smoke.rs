@@ -228,6 +228,28 @@ fn ttbr1_simd_store_and_load() {
 }
 
 #[test]
+fn ttbr1_structure_accesses_interleave_lanes_and_update_base() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    board.cpu.registers.set_raw(Register::CPACR_EL1, 0, 3 << 20);
+    board.cpu.state.x[14] = DATA;
+    board.cpu.state.v[0] = [1, 2];
+    board.cpu.state.v[1] = [3, 4];
+    board.cpu.state.x[10] = DATA;
+    let run = run_words(&mut board, &[0x4c9f8dc0, 0x4c408d42]);
+    assert_eq!(run.completions, 2);
+    assert_eq!(board.cpu.state.x[14], DATA + 32);
+    let mut bytes = [0; 32];
+    assert!(board.read_physical(DATA_PA, &mut bytes));
+    let lanes = bytes
+        .chunks_exact(8)
+        .map(|lane| u64::from_le_bytes(lane.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(lanes, [1, 3, 2, 4]);
+    assert_eq!(&board.cpu.state.v[2..4], &[[1, 2], [3, 4]]);
+}
+
+#[test]
 fn ttbr1_load_literals_from_guest_text() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);
