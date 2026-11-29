@@ -1,4 +1,4 @@
-use std::{io, ptr, slice, time::Instant};
+use std::{io, os::fd::OwnedFd, ptr, slice, time::Instant};
 
 use anyhow::Result;
 use stela_compiler::{GuestState, TargetCpu, x86_64::pinned};
@@ -118,6 +118,7 @@ pub(crate) struct PosixHost {
     clock: Instant,
     regime: Option<Regime>,
     pub(crate) disk: Option<Disk>,
+    pub(crate) console_input: Option<OwnedFd>,
     pub(crate) native_runs: u64,
     pub(crate) exceptions: u64,
     pub(crate) first_exception: Option<Event>,
@@ -139,6 +140,7 @@ impl PosixHost {
             clock: Instant::now(),
             regime: None,
             disk: None,
+            console_input: None,
             native_runs: 0,
             exceptions: 0,
             first_exception: None,

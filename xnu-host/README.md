@@ -86,7 +86,10 @@ existir; use apenas um runner por diretório de log.
 
 O leitor pode acompanhar o arquivo em append e usar `START`/`STOP`
 para delimitar as execuções. Mensagens do guest têm prefixo `KPRINTF:`,
-`CONSOLE_WRITE:`, `ASSERT:` ou `PANIC:`. Escritas de console podem
+`CONSOLE_WRITE:`, `ASSERT:`, `PANIC:` ou `USER_ENTER:` (PC da primeira
+entrada solicitada no EL0). O guest pode consultar stdin sem bloquear
+via `CONSOLE_READ` (993); em um terminal, as linhas chegam ao pressionar
+Enter. Escritas de console podem
 completar uma linha iniciada em uma chamada anterior; prompts e o trecho
 pendente no fim do run também são publicados. O log é exclusivo da
 saída de console e do ciclo de vida, não um dump de todos os diagnósticos.

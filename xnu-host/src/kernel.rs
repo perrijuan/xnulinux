@@ -1,4 +1,11 @@
-use std::{collections::BTreeMap, fs, io::Read, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    os::fd::AsFd,
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use object::{
@@ -613,6 +620,7 @@ pub fn run(
     let chip = Chip::AppleM2;
     let mut host = PosixHost::new(RAM_BASE, RAM_BYTES)?;
     host.disk = disk;
+    host.console_input = io::stdin().as_fd().try_clone_to_owned().ok();
     load_image(&mut host, &image, &bytes, load)?;
     let (boot_args, sp) =
         boot_arguments(&mut host, &image, load, root.as_ref(), options.boot_args)?;

@@ -659,6 +659,44 @@ fn hosted_wfe_can_resume_without_waking_wfi() {
 }
 
 #[test]
+fn linux64_console_input_polls_and_reports_user_entry() {
+    use std::{io::Write, os::unix::net::UnixStream};
+
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    let (input, mut writer) = UnixStream::pair().unwrap();
+    board.host.console_input = Some(input.into());
+    let call = |board: &mut Board, id, arg| {
+        board.cpu.pc = KPRINTF_RETURN - 4;
+        board.cpu.state.x[..3].copy_from_slice(&[id, arg, 0]);
+        let stop = Execution::new(board.statistics.blocks + 100).until_stop(board);
+        assert!(matches!(stop, End::Engine(Stop::Breakpoint(HOOK))));
+        let result = dispatch(board, HOOK).unwrap();
+        assert_eq!(board.cpu.pc, KPRINTF_RETURN);
+        assert_eq!(board.cpu.state.x[0], 0);
+        result
+    };
+    let read = |board: &mut Board| {
+        assert_eq!(call(board, 993, DATA), Call::Returned);
+        let mut result = [0; 8];
+        assert!(board.read_physical(DATA_PA + 16, &mut result));
+        i64::from_le_bytes(result)
+    };
+    assert!(board.host.write_ram(DATA_PA, &(DATA + 128).to_le_bytes()));
+    assert!(board.host.write_ram(DATA_PA + 8, &16u64.to_le_bytes()));
+    assert_eq!(read(&mut board), 0);
+    writer.write_all(b"echo ready\n").unwrap();
+    assert_eq!(read(&mut board), 11);
+    let mut bytes = [0; 16];
+    assert!(board.read_physical(DATA_PA + 128, &mut bytes));
+    assert_eq!(&bytes[..11], b"echo ready\n");
+    assert_eq!(&bytes[11..], &[0; 5]);
+    drop(writer);
+    assert_eq!(read(&mut board), 0);
+    assert_eq!(call(&mut board, 9100, 0x1234), Call::UserEnter(0x1234));
+}
+
+#[test]
 fn linux64_random_writes_only_to_writable_guest_ram() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);

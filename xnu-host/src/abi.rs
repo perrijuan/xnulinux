@@ -1,6 +1,7 @@
 use std::{
     fs::File,
     io::Read,
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,11 +23,13 @@ const DISK_SIZE: u64 = 821;
 const RANDOM: u64 = 822;
 const IPI: u64 = 841;
 const HALT: u64 = 992;
+const CONSOLE_READ: u64 = 993;
 const RAMDISK_SIZE: u64 = 995;
 const CONSOLE_WRITE: u64 = 996;
 const ASSERT: u64 = 997;
 const KPRINTF: u64 = 998;
 const PANIC: u64 = 999;
+const USER_ENTER: u64 = 9100;
 const MAX_LINE: usize = 4096;
 const MAX_WRITE: usize = 64 * 1024;
 const PAGE: u64 = 4096;
@@ -39,6 +42,7 @@ pub(crate) enum Call {
     ConsoleWrite(Vec<u8>),
     Assert(Vec<u8>),
     Panic { line: Vec<u8>, caller: u64 },
+    UserEnter(u64),
     Halt { restart: bool },
 }
 
@@ -121,6 +125,13 @@ pub(crate) fn dispatch(board: &mut Board, hook: u64) -> Result<Call> {
             resume(board, lr);
             Ok(Call::Returned)
         }
+        CONSOLE_READ => {
+            if arg != 0 {
+                console_input(board, arg)?;
+            }
+            resume(board, lr);
+            Ok(Call::Returned)
+        }
         RANDOM => {
             if arg != 0 && arg2 != 0 {
                 let count = usize::try_from(arg2)?;
@@ -174,6 +185,10 @@ pub(crate) fn dispatch(board: &mut Board, hook: u64) -> Result<Call> {
             line: read_line(board, arg)?,
             caller: arg2,
         }),
+        USER_ENTER => {
+            resume(board, lr);
+            Ok(Call::UserEnter(arg))
+        }
         _ => bail!("unsupported Linux64 call {id}"),
     }
 }
@@ -182,6 +197,45 @@ fn resume(board: &mut Board, lr: u64) {
     board.cpu.state.x[0] = 0;
     board.cpu.pc = lr;
     board.cpu.pstate.btype = 0;
+}
+
+fn console_input(board: &mut Board, request: u64) -> Result<()> {
+    let mut args = [0; 16];
+    read_bytes(board, request, &mut args)?;
+    let buffer = u64::from_le_bytes(args[..8].try_into().unwrap());
+    let len = u64::from_le_bytes(args[8..].try_into().unwrap()).min(MAX_WRITE as u64) as usize;
+    let result = writable_spans(
+        board,
+        request
+            .checked_add(16)
+            .context("console result address overflow")?,
+        8,
+    )?;
+    let mut count = 0;
+    if len != 0 && buffer != 0 && board.host.console_input.is_some() {
+        let spans = writable_spans(board, buffer, len)?;
+        let mut bytes = vec![0; len];
+        count = read_available(
+            board.host.console_input.as_ref().unwrap().as_fd(),
+            &mut bytes,
+        );
+        write_spans(board, spans, &bytes[..count])?;
+    }
+    write_spans(board, result, &(count as i64).to_le_bytes())
+}
+
+fn read_available(fd: BorrowedFd<'_>, bytes: &mut [u8]) -> usize {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // A zero timeout leaves a console poll non-blocking when there is no input.
+    if unsafe { libc::poll(&mut poll, 1, 0) } <= 0 || poll.revents & libc::POLLIN == 0 {
+        return 0;
+    }
+    let count = unsafe { libc::read(poll.fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+    count.max(0) as usize
 }
 
 fn disk_io(board: &mut Board, request: u64) -> Result<()> {
@@ -233,17 +287,7 @@ fn transfer_disk(
             .unwrap()
             .read(offset, &mut bytes)
             .map_err(host_errno)?;
-        let mut left = &bytes[..count];
-        for (pa, len) in spans {
-            if left.is_empty() {
-                break;
-            }
-            let part = len.min(left.len());
-            if !board.host.write_ram(pa, &left[..part]) {
-                return Err(libc::EFAULT);
-            }
-            left = &left[part..];
-        }
+        write_spans(board, spans, &bytes[..count]).map_err(|_| libc::EFAULT)?;
         Ok(count)
     } else {
         let mut bytes = vec![0; len as usize];
@@ -347,12 +391,17 @@ fn write_bytes(board: &mut Board, va: u64, bytes: &[u8]) -> Result<()> {
 
 fn write_spans(board: &mut Board, spans: Vec<(u64, usize)>, mut bytes: &[u8]) -> Result<()> {
     for (pa, len) in spans {
+        let len = len.min(bytes.len());
+        if len == 0 {
+            break;
+        }
         ensure!(
             board.host.write_ram(pa, &bytes[..len]),
             "guest buffer write outside RAM"
         );
         bytes = &bytes[len..];
     }
+    ensure!(bytes.is_empty(), "guest buffer shorter than write");
     Ok(())
 }
 

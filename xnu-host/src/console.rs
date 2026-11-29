@@ -124,6 +124,7 @@ impl Console {
             Call::Kprintf { line, .. } => self.guest("KPRINTF", &line)?,
             Call::ConsoleWrite(bytes) => self.write_bytes(&bytes)?,
             Call::Assert(line) => self.guest("ASSERT", &line)?,
+            Call::UserEnter(pc) => self.guest("USER_ENTER", format!("pc={pc:#x}").as_bytes())?,
             Call::Panic { line, caller } => {
                 self.finish_console()?;
                 self.guest("PANIC", &line)?;
