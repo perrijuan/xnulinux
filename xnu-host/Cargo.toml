@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "xnu-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+stela-compiler = { git = "https://github.com/garvitsurana271/stambha", rev = "cbd87be1764c0d3f4202af067c0bbb5b042fead5" }
+stela-contracts = { git = "https://github.com/garvitsurana271/stambha", rev = "cbd87be1764c0d3f4202af067c0bbb5b042fead5" }
+stela-engine = { git = "https://github.com/garvitsurana271/stambha", rev = "cbd87be1764c0d3f4202af067c0bbb5b042fead5", features = ["test-support"] }
+stela-loader = { git = "https://github.com/garvitsurana271/stambha", rev = "cbd87be1764c0d3f4202af067c0bbb5b042fead5" }
