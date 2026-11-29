@@ -5,14 +5,14 @@ use std::{
 
 use stela_compiler::{
     GuestAddress, Lifter,
-    aarch64::{AddressMode, Decoder, MemoryTransfer, Operation, Register, Width},
+    aarch64::{AddressMode, Decoder, MemoryTransfer, Operation, Register, Width, simd},
 };
 use stela_engine::machine::{
     Cpu, Host, Machine, NoDevices, RequirementKind, Stop,
     engine::RunBudget,
     mmu::{
         self, Access, MemoryType, Outcome, TableMemory,
-        alignment::{Kind, Shape},
+        alignment::{Kind, MemoryCheck, Shape},
     },
 };
 
@@ -48,30 +48,55 @@ pub(crate) struct Execution {
 }
 
 impl Execution {
+    #[cfg(test)]
     pub(crate) fn new(limit: u64) -> Self {
+        Self::bounded(limit, Duration::from_secs(5))
+    }
+
+    pub(crate) fn bounded(limit: u64, timeout: Duration) -> Self {
         Self {
-            deadline: Instant::now() + Duration::from_secs(5),
+            deadline: Instant::now() + timeout,
             limit,
             completions: 0,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn until_stop(&mut self, board: &mut Board) -> End {
+        self.until_stop_with(board, |_| Ok(())).unwrap()
+    }
+
+    pub(crate) fn until_stop_with(
+        &mut self,
+        board: &mut Board,
+        mut progress: impl FnMut(&Board) -> anyhow::Result<()>,
+    ) -> anyhow::Result<End> {
+        let interval = Duration::from_secs(1);
+        let mut next = Instant::now() + interval;
         loop {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let remaining = self.deadline.saturating_duration_since(now);
             let Some(blocks) = self.limit.checked_sub(self.completions) else {
-                return End::Budget;
+                return Ok(End::Budget);
             };
             if blocks <= board.statistics.blocks || remaining.is_zero() {
-                return End::Budget;
+                return Ok(End::Budget);
             }
+            if now >= next {
+                progress(board)?;
+                next = now + interval;
+            }
+            let slice = remaining.min(next.saturating_duration_since(now));
             board.host.last_native_fault = None;
             let stop = board.run_with_budget(RunBudget {
                 blocks,
                 host_ticks: Some(
-                    ((remaining.as_nanos() * u128::from(CLOCK)) / 1_000_000_000) as u64,
+                    (((slice.as_nanos() * u128::from(CLOCK)) / 1_000_000_000) as u64).max(1),
                 ),
             });
+            if matches!(stop, Stop::Budget) {
+                continue;
+            }
             let (fault, write) = match (&stop, board.host.last_native_fault) {
                 (Stop::Unsupported(req), Some((14, address, write)))
                     if req.pc == board.cpu.pc
@@ -85,12 +110,12 @@ impl Execution {
                 {
                     (address, write)
                 }
-                _ => return End::Engine(stop),
+                _ => return Ok(End::Engine(stop)),
             };
             match complete(board, fault, write) {
                 Ok(true) => self.completions += 1,
-                Ok(false) => return End::Engine(stop),
-                Err((address, outcome)) => return End::Data { address, outcome },
+                Ok(false) => return Ok(End::Engine(stop)),
+                Err((address, outcome)) => return Ok(End::Data { address, outcome }),
             }
         }
     }
@@ -127,6 +152,23 @@ fn write(cpu: &mut Cpu, register: Register, value: u64) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Data {
+    Int(Register),
+    Vector(u8),
+}
+
+fn vector_transfer(load: bool) -> MemoryTransfer {
+    if load {
+        MemoryTransfer::Load {
+            signed: false,
+            width: Width::X64,
+        }
+    } else {
+        MemoryTransfer::Store
+    }
+}
+
 fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Result<bool, (u64, Outcome)> {
     let pc = board.cpu.pc;
     let controls = board.cpu.controls(board.cpu.regime());
@@ -156,7 +198,7 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Result<bool, (
         } => (
             transfer,
             bytes,
-            [data, Register::Zero],
+            [Data::Int(data), Data::Int(Register::Zero)],
             1,
             base,
             i64::from(displacement),
@@ -172,7 +214,7 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Result<bool, (
         } => (
             transfer,
             bytes,
-            data,
+            data.map(Data::Int),
             2,
             base,
             i64::from(displacement),
@@ -189,13 +231,72 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Result<bool, (
             (
                 op.transfer,
                 op.bytes,
-                [op.data, Register::Zero],
+                [Data::Int(op.data), Data::Int(Register::Zero)],
                 1,
                 op.base,
                 index.wrapping_shl(u32::from(op.shift)),
                 AddressMode::Offset,
             )
         }
+        Operation::MemoryNonTemporal(op) => {
+            use stela_compiler::aarch64::non_temporal;
+            let non_temporal::Data::Integer(regs) = op.data else {
+                return Ok(false);
+            };
+            let transfer = if op.load {
+                MemoryTransfer::Load {
+                    signed: false,
+                    width: if op.bytes == 8 {
+                        Width::X64
+                    } else {
+                        Width::W32
+                    },
+                }
+            } else {
+                MemoryTransfer::Store
+            };
+            (
+                transfer,
+                op.bytes,
+                regs.map(Data::Int),
+                2,
+                op.base,
+                i64::from(op.displacement),
+                AddressMode::Offset,
+            )
+        }
+        Operation::Simd(simd::Operand::Memory {
+            load,
+            bytes,
+            vector,
+            base,
+            displacement,
+            mode,
+        }) => (
+            vector_transfer(load),
+            bytes,
+            [Data::Vector(vector), Data::Vector(0)],
+            1,
+            base,
+            i64::from(displacement),
+            mode,
+        ),
+        Operation::Simd(simd::Operand::MemoryPair {
+            load,
+            bytes,
+            vectors,
+            base,
+            displacement,
+            mode,
+        }) => (
+            vector_transfer(load),
+            bytes,
+            vectors.map(Data::Vector),
+            2,
+            base,
+            i64::from(displacement),
+            mode,
+        ),
         _ => return Ok(false),
     };
     let store = transfer == MemoryTransfer::Store;
@@ -208,70 +309,124 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Result<bool, (
     };
     if address != fault
         || store != failed_write
-        || !matches!(bytes, 1 | 2 | 4 | 8)
-        || (mode != AddressMode::Offset && regs[..count].contains(&base))
+        || !matches!(bytes, 1 | 2 | 4 | 8 | 16)
+        || (mode != AddressMode::Offset && regs[..count].contains(&Data::Int(base)))
         || (base == Register::Sp && controls.sctlr & (1 << 3) != 0 && !original.is_multiple_of(16))
         || (!store && count == 2 && regs[0] == regs[1])
+        || (count == 2 && bytes == 16 && !address.is_multiple_of(8))
     {
         return Ok(false);
     }
     let size = u64::from(bytes);
-    let mut physical = [0; 2];
-    for (i, pa) in physical[..count].iter_mut().enumerate() {
+    let split_vector_pair = count == 2 && bytes == 16 && !address.is_multiple_of(16);
+    let mut physical = [[(0, 0); 2]; 2];
+    let shape = Shape {
+        kind: Kind::Plain,
+        bytes: size,
+        pair: false,
+    };
+    let access = if store { Access::Write } else { Access::Read };
+    for (i, parts) in physical[..count].iter_mut().enumerate() {
         let Some(va) = address.checked_add(i as u64 * size) else {
             return Ok(false);
         };
-        if va % PAGE + size > PAGE {
-            return Ok(false);
-        }
-        let outcome = mmu::translate_checked(
-            &controls,
-            va,
-            if store { Access::Write } else { Access::Read },
-            board.cpu.requester(),
-            Shape {
-                kind: Kind::Plain,
-                bytes: size,
-                pair: false,
-            },
-            &mut board.host,
-        );
-        match outcome {
-            Outcome::Mapped(t)
-                if t.memory == MemoryType::Normal
-                    && t.attributes != mmu::attributes::TAGGED
-                    && board.host.contains(t.physical, usize::from(bytes)) =>
-            {
-                *pa = t.physical
+        let first = if split_vector_pair {
+            8
+        } else {
+            size.min(PAGE - va % PAGE)
+        };
+        for (slot, (offset, len)) in parts.iter_mut().zip([(0, first), (first, size - first)]) {
+            if len == 0 {
+                break;
             }
-            Outcome::Mapped(_) => return Ok(false),
-            _ => return Err((va, outcome)),
+            let Some(part) = va.checked_add(offset) else {
+                return Ok(false);
+            };
+            let outcome = if split_vector_pair {
+                mmu::translate_checked_part(
+                    &controls,
+                    part,
+                    access,
+                    board.cpu.requester(),
+                    MemoryCheck::aligned(),
+                    &mut board.host,
+                )
+            } else if offset == 0 {
+                mmu::translate_checked(
+                    &controls,
+                    part,
+                    access,
+                    board.cpu.requester(),
+                    shape,
+                    &mut board.host,
+                )
+            } else {
+                mmu::translate_checked_part(
+                    &controls,
+                    part,
+                    access,
+                    board.cpu.requester(),
+                    MemoryCheck::new(shape, va),
+                    &mut board.host,
+                )
+            };
+            match outcome {
+                Outcome::Mapped(t)
+                    if t.memory == MemoryType::Normal
+                        && t.attributes != mmu::attributes::TAGGED
+                        && board.host.contains(t.physical, len as usize) =>
+                {
+                    *slot = (t.physical, len as usize)
+                }
+                Outcome::Mapped(_) => return Ok(false),
+                _ => return Err((part, outcome)),
+            }
         }
     }
 
-    for (&pa, &reg) in physical[..count].iter().zip(&regs) {
+    for (parts, &reg) in physical[..count].iter().zip(&regs) {
         let n = usize::from(bytes);
         match transfer {
             MemoryTransfer::Store => {
-                let value = read(&board.cpu, reg).to_le_bytes();
-                assert!(board.host.write_ram(pa, &value[..n]));
+                let value = match reg {
+                    Data::Int(reg) => u128::from(read(&board.cpu, reg)),
+                    Data::Vector(reg) => {
+                        let [low, high] = board.cpu.state.v[usize::from(reg)];
+                        u128::from(low) | (u128::from(high) << 64)
+                    }
+                }
+                .to_le_bytes();
+                let split = parts[0].1;
+                assert!(board.host.write_ram(parts[0].0, &value[..split]));
+                if split != n {
+                    assert!(board.host.write_ram(parts[1].0, &value[split..n]));
+                }
             }
             MemoryTransfer::Load { signed, width } => {
-                let mut raw = [0; 8];
-                assert!(board.host.read_ram(pa, &mut raw[..n]));
+                let mut raw = [0; 16];
+                let split = parts[0].1;
+                assert!(board.host.read_ram(parts[0].0, &mut raw[..split]));
+                if split != n {
+                    assert!(board.host.read_ram(parts[1].0, &mut raw[split..n]));
+                }
                 if signed && raw[n - 1] & 0x80 != 0 {
                     raw[n..].fill(0xff);
                 }
-                let value = u64::from_le_bytes(raw);
-                write(
-                    &mut board.cpu,
-                    reg,
-                    if width == Width::W32 {
-                        u64::from(value as u32)
-                    } else {
-                        value
-                    },
-                );
+                let value = u128::from_le_bytes(raw);
+                match reg {
+                    Data::Int(reg) => write(
+                        &mut board.cpu,
+                        reg,
+                        if width == Width::W32 {
+                            u64::from(value as u32)
+                        } else {
+                            value as u64
+                        },
+                    ),
+                    Data::Vector(reg) => {
+                        board.cpu.state.v[usize::from(reg)] = [value as u64, (value >> 64) as u64]
+                    }
+                }
             }
         }
     }

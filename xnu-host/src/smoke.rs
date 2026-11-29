@@ -6,6 +6,7 @@ use stela_engine::machine::{
 
 use crate::{
     abi::{Call, dispatch},
+    console::Console,
     host::{CLOCK, PosixHost},
     serial::{Board, End, Execution},
 };
@@ -17,6 +18,8 @@ const DATA: u64 = VA + 0x1000;
 const RAM: u64 = 0x8_1000_0000;
 const CODE_PA: u64 = RAM + 0x3000;
 const DATA_PA: u64 = RAM + 0x5000;
+#[cfg(test)]
+const NEXT_DATA_PA: u64 = RAM + 0x8000;
 const AF: u64 = 1 << 10;
 const RO: u64 = 1 << 7;
 const XN: u64 = (1 << 53) | (1 << 54);
@@ -95,10 +98,11 @@ fn cell(board: &mut Board) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
-pub fn run() {
+pub fn run(console: &mut Console) -> anyhow::Result<()> {
     let mut board = fixture(false);
-    let mut run = Execution::new(100);
-    match run.until_stop(&mut board) {
+    let mut run = Execution::bounded(100, std::time::Duration::from_secs(5));
+    console.state("running", Some(&board), None)?;
+    match run.until_stop_with(&mut board, |_| Ok(()))? {
         End::Engine(Stop::Breakpoint(HOOK)) => {}
         stop => panic!(
             "before KPRINTF: {stop:?}, pc={:#x}, first exception={:?}",
@@ -108,7 +112,7 @@ pub fn run() {
     assert_eq!(cell(&mut board), 34);
     assert_eq!(board.cpu.state.x[9], 34);
     assert_eq!(run.completions, 2);
-    println!("EL1 high-VA read/write OK");
+    console.host_line("EL1 high-VA read/write OK")?;
     let Call::Kprintf { line, return_pc } = dispatch(&mut board, HOOK).unwrap() else {
         panic!("expected KPRINTF")
     };
@@ -116,24 +120,34 @@ pub fn run() {
     assert_eq!(return_pc, KPRINTF_RETURN);
     assert_eq!(board.cpu.pc, KPRINTF_RETURN);
     assert_eq!(board.cpu.state.x[0], 0);
-    println!("KPRINTF: {}", String::from_utf8(line).unwrap());
-    let stop = run.until_stop(&mut board);
+    console.call(Call::Kprintf { line, return_pc })?;
+    let stop = run.until_stop_with(&mut board, |_| Ok(()))?;
     assert!(
         matches!(stop, End::Engine(Stop::Breakpoint(HOOK))),
         "{stop:?}"
     );
     assert_eq!(board.cpu.state.x[30], VA + 10 * 4);
-    assert_eq!(
-        dispatch(&mut board, HOOK).unwrap(),
-        Call::Halt { restart: false }
-    );
-    println!("HALT: 0");
+    let call = dispatch(&mut board, HOOK).unwrap();
+    assert_eq!(call, Call::Halt { restart: false });
+    let reason = console.call(call)?.unwrap();
+    console.stop(&board, &reason)
 }
 
 #[test]
 fn ttbr1_read_write_kprintf_halt() {
     let _ram = TEST_RAM.lock().unwrap();
-    run();
+    let dir = std::env::temp_dir().join(format!("xnu-host-smoke-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("console.log");
+    run(&mut Console::open(Some(path.clone()), "--synthetic").unwrap()).unwrap();
+    let log = std::fs::read_to_string(path).unwrap();
+    assert!(log.contains("KPRINTF: xnu-host abi5 smoke\nHALT: 0\nSTOP "));
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("xnu-host-state.json")).unwrap()).unwrap();
+    assert_eq!(state["phase"], "stopped");
+    assert_eq!(state["last_console_line"], "KPRINTF: xnu-host abi5 smoke");
+    assert_eq!(state["stop_reason"], "HALT: 0");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -151,4 +165,112 @@ fn ttbr1_store_to_readonly_page_is_refused() {
     assert_eq!(board.cpu.pc, VA + 8);
     assert_eq!(run.completions, 1);
     assert_eq!(cell(&mut board), 33);
+}
+
+#[test]
+fn ttbr1_split_load_and_non_temporal_store() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    let index = ((DATA + 4096) >> 12) & 511;
+    assert!(board.host.write_ram(
+        RAM + 0x2000 + index * 8,
+        &(NEXT_DATA_PA | AF | XN | 3).to_le_bytes()
+    ));
+    assert!(board.host.write_ram(DATA_PA + 4092, &[1, 2, 3, 4]));
+    assert!(board.host.write_ram(NEXT_DATA_PA, &[5, 6, 7, 8]));
+    // ldr x9, [x2]; stnp x9, x10, [x3]
+    assert!(
+        board
+            .host
+            .write_ram(CODE_PA + 4, &0xa800_2869u32.to_le_bytes())
+    );
+    board.cpu.state.x[2] = DATA + 4092;
+    board.cpu.state.x[3] = DATA;
+    board.cpu.state.x[10] = 42;
+    board.set_breakpoints(&[VA + 8]);
+    let mut run = Execution::new(100);
+    assert!(matches!(run.until_stop(&mut board), End::Engine(Stop::Breakpoint(pc)) if pc == VA+8));
+    assert_eq!(run.completions, 2);
+    assert_eq!(cell(&mut board), 0x0807_0605_0403_0201);
+    let mut second = [0; 8];
+    assert!(board.read_physical(DATA_PA + 8, &mut second));
+    assert_eq!(u64::from_le_bytes(second), 42);
+}
+
+#[test]
+fn ttbr1_simd_store_and_load() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    let code: Vec<_> = [0x3d80_0040u32, 0x3dc0_0041, 0xad00_0060]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(board.host.write_ram(CODE_PA, &code));
+    board.cpu.registers.set_raw(Register::CPACR_EL1, 0, 3 << 20);
+    board.cpu.state.v[0] = [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00];
+    board.cpu.state.x[3] = DATA + 24;
+    board.set_breakpoints(&[VA + 12]);
+    let mut run = Execution::new(100);
+    let stop = run.until_stop(&mut board);
+    assert!(
+        matches!(stop, End::Engine(Stop::Breakpoint(pc)) if pc == VA + 12),
+        "{stop:?}"
+    );
+    assert_eq!(run.completions, 3);
+    assert_eq!(board.cpu.state.v[1], board.cpu.state.v[0]);
+    assert_eq!(cell(&mut board), board.cpu.state.v[0][0]);
+    let mut pair = [0; 32];
+    assert!(board.read_physical(DATA_PA + 24, &mut pair));
+    assert!(
+        pair.chunks_exact(16)
+            .all(|v| v[..8] == board.cpu.state.v[0][0].to_le_bytes()
+                && v[8..] == board.cpu.state.v[0][1].to_le_bytes())
+    );
+}
+
+#[test]
+fn linux64_console_write_assert_and_panic() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    let dir = std::env::temp_dir().join(format!("xnu-host-abi-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("console.log");
+    let mut console = Console::open(Some(path.clone()), "--synthetic").unwrap();
+    assert!(
+        board
+            .host
+            .write_ram(DATA_PA + 16, b"boot complete\npartial")
+    );
+    assert!(
+        board
+            .host
+            .write_ram(DATA_PA + 64, b"boot.c\0valid\0panic text\0")
+    );
+    let info: Vec<_> = [DATA + 64, 17, DATA + 71]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    assert!(board.host.write_ram(DATA_PA + 128, &info));
+    for (id, arg, arg2) in [
+        (996, DATA + 16, 21),
+        (997, DATA + 128, 0),
+        (999, DATA + 77, 0x1234),
+    ] {
+        board.cpu.pc = KPRINTF_RETURN - 4;
+        board.cpu.state.x[..3].copy_from_slice(&[id, arg, arg2]);
+        let stop = Execution::new(100).until_stop(&mut board);
+        assert!(matches!(stop, End::Engine(Stop::Breakpoint(HOOK))));
+        let reason = console.call(dispatch(&mut board, HOOK).unwrap()).unwrap();
+        if id == 999 {
+            assert_eq!(reason.as_deref(), Some("PANIC caller=0x1234"));
+            console.stop(&board, &reason.unwrap()).unwrap();
+        } else {
+            assert_eq!(board.cpu.pc, KPRINTF_RETURN);
+            assert_eq!(board.cpu.state.x[0], 0);
+            assert!(reason.is_none());
+        }
+    }
+    let log = std::fs::read_to_string(path).unwrap();
+    assert!(log.contains("CONSOLE_WRITE: boot complete\nASSERT: boot.c:17: valid\nCONSOLE_WRITE: partial\nPANIC: panic text\nSTOP "));
+    std::fs::remove_dir_all(dir).unwrap();
 }

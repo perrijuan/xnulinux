@@ -2,6 +2,7 @@
 compile_error!("xnu-host requires Linux x86-64");
 
 mod abi;
+pub mod console;
 mod host;
 pub mod kernel;
 mod serial;

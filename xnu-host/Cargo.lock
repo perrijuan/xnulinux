@@ -768,6 +768,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "object",
+ "serde_json",
  "stela-compiler",
  "stela-contracts",
  "stela-engine",

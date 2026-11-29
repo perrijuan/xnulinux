@@ -1,10 +1,15 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
+use object::{
+    LittleEndian,
+    macho::{MH_FILESET, MachHeader64, N_SECT, N_TYPE},
+    read::macho::{MachHeader, Nlist},
+};
 use stela_compiler::TargetCpu;
 use stela_contracts::{Chip, identity::Identity};
 use stela_engine::machine::{
-    Cpu, CpuProfile, Host, Machine, NoDevices, cpu::HCR_API, exception::Pstate,
+    Cpu, CpuProfile, Host, Machine, NoDevices, Stop, cpu::HCR_API, exception::Pstate,
     registers::encodings::MPIDR_EL1, system::Register,
 };
 use stela_loader::{
@@ -14,8 +19,10 @@ use stela_loader::{
 };
 
 use crate::{
+    abi,
+    console::Console,
     host::{CLOCK, PosixHost},
-    serial::Execution,
+    serial::{End, Execution},
 };
 
 const RAM_BASE: u64 = 0x8_0000_0000;
@@ -24,6 +31,77 @@ const PAGE: u64 = 0x4000;
 const MSR: u32 = 0xd510_109f;
 const PACIBSP: u32 = 0xd503_237f;
 const ARM_INIT_VA: u64 = 0xffff_fff0_0a73_b064;
+
+struct ConsoleHook {
+    activate_at: u64,
+    slot: u64,
+}
+
+fn console_hook(bytes: &[u8], image: &KernelCollection) -> Result<Option<ConsoleHook>> {
+    let offset = if image.file_type == MH_FILESET {
+        let Some(inner) = image.fileset_entry("com.apple.kernel") else {
+            return Ok(None);
+        };
+        inner.file_offset
+    } else {
+        0
+    };
+    type Header = MachHeader64<LittleEndian>;
+    let parsed = (|| -> object::read::Result<_> {
+        let header = Header::parse(bytes, offset)?;
+        let mut cmds = header.load_commands(LittleEndian, bytes, offset)?;
+        while let Some(cmd) = cmds.next()? {
+            if let Some(symtab) = cmd.symtab()? {
+                let symbols = symtab.symbols::<Header, _>(LittleEndian, bytes)?;
+                let mut found = [None; 3];
+                for symbol in symbols.iter().filter(|s| s.n_type() & N_TYPE == N_SECT) {
+                    let name = symbol
+                        .name(LittleEndian, symbols.strings())
+                        .unwrap_or_default();
+                    if let Some(i) = [
+                        b"_linux64_abi_version".as_slice(),
+                        b"_linux64_hook",
+                        b"_PE_init_platform",
+                    ]
+                    .iter()
+                    .position(|&wanted| name == wanted)
+                    {
+                        found[i] = Some(symbol.n_value(LittleEndian));
+                    }
+                }
+                return Ok(found);
+            }
+        }
+        Ok([None; 3])
+    })()
+    .map_err(|e| anyhow!("read kernel symbols: {e}"))?;
+    let [Some(abi), Some(slot), Some(activate_at)] = parsed else {
+        return Ok(None);
+    };
+    let Some(segment) = image.segment_containing(abi) else {
+        return Ok(None);
+    };
+    let offset = abi - segment.vm_address;
+    if offset.saturating_add(4) > segment.file_size {
+        return Ok(None);
+    }
+    let start = (segment.file_offset + offset) as usize;
+    if bytes.get(start..start + 4) != Some(&5u32.to_le_bytes()) {
+        return Ok(None);
+    }
+    ensure!(
+        slot.is_multiple_of(8)
+            && activate_at.is_multiple_of(4)
+            && image
+                .segment_containing(slot)
+                .is_some_and(|seg| slot.saturating_add(8) <= seg.vm_end())
+            && image
+                .segment_containing(activate_at)
+                .is_some_and(|seg| seg.initial_protection & 4 != 0),
+        "invalid Linux64 hook symbols"
+    );
+    Ok(Some(ConsoleHook { activate_at, slot }))
+}
 
 fn load_image(
     host: &mut PosixHost,
@@ -58,6 +136,24 @@ fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> 
     tree.ensure_child("/", "chosen")?;
     tree.ensure_child("/chosen", "memory-map")?;
     tree.ensure_child("/", "cpus")?;
+    tree.ensure_child("/cpus", "cpu0")?;
+    tree.set_property("/cpus/cpu0", "state", b"running\0".to_vec())?;
+    tree.set_property("/cpus/cpu0", "reg", 0u32.to_le_bytes().to_vec())?;
+    tree.set_property(
+        "/cpus/cpu0",
+        "timebase-frequency",
+        CLOCK.to_le_bytes().to_vec(),
+    )?;
+    tree.ensure_child("/", "arm-io")?;
+    tree.set_property("/arm-io", "device_type", b"linux64-io\0".to_vec())?;
+    tree.set_property(
+        "/arm-io",
+        "ranges",
+        [0u64, 0x70_0000_0000, 0x1000_0000]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect(),
+    )?;
     let tree = tree.serialize();
     let args_bytes = boot_args::encode(&BootArgs {
         revision: boot_args::REVISION,
@@ -102,9 +198,14 @@ fn known_pcs(image: &KernelCollection, bytes: &[u8], load: u64, wanted: u32) -> 
         .collect()
 }
 
-pub fn run(path: &Path, budget: u64) -> Result<()> {
+pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -> Result<()> {
     let bytes = fs::read(path)?;
-    let image = KernelCollection::parse_executable(&bytes)?;
+    let image = if bytes.get(12..16) == Some(&MH_FILESET.to_le_bytes()) {
+        KernelCollection::parse(&bytes)?
+    } else {
+        KernelCollection::parse_executable(&bytes)?
+    };
+    let hook = console_hook(&bytes, &image)?;
     let load = RAM_BASE + (image.vm_base & 0x1f_ffff);
     let entry_va = image.entry()?.pc;
     let entry = image.physical_address(load, entry_va)?;
@@ -146,7 +247,11 @@ pub fn run(path: &Path, budget: u64) -> Result<()> {
         }
     }
     machine.set_traces(&trace);
-    machine.set_breakpoints(&[0x200, 0x400]);
+    if let Some(hook) = &hook {
+        machine.set_breakpoints(&[0x200, 0x400, hook.activate_at]);
+    } else {
+        machine.set_breakpoints(&[0x200, 0x400]);
+    }
     println!(
         "XNU vm_base={:#x} load={load:#x} entry_va={entry_va:#x} entry_pa={entry:#x} image_bytes={:#x} segments={} boot_args={boot_args:#x} sp={sp:#x} EL={} SCTLR_EL1={:#x} HCR_EL2={hcr:#x} budget={budget}",
         image.vm_base,
@@ -155,8 +260,44 @@ pub fn run(path: &Path, budget: u64) -> Result<()> {
         machine.cpu.pstate.el,
         machine.cpu.read(Register::SCTLR_EL1)
     );
-    let mut run = Execution::new(budget);
-    let stop = run.until_stop(&mut machine);
+    console.state("running", Some(&machine), None)?;
+    let mut run = Execution::bounded(budget, timeout);
+    let mut installed = false;
+    let stop = loop {
+        let end = run.until_stop_with(&mut machine, |board| {
+            console.state("running", Some(board), None)
+        })?;
+        if let (End::Engine(Stop::Breakpoint(pc)), Some(hook)) = (&end, &hook) {
+            if !installed && *pc == hook.activate_at {
+                let pa = image.physical_address(load, hook.slot)?;
+                let mut previous = [0; 8];
+                ensure!(
+                    machine.read_virtual(hook.slot, &mut previous) && previous == [0; 8],
+                    "Linux64 hook slot is not mapped and zero after fixups"
+                );
+                ensure!(
+                    machine.host.write_ram(pa, &hook.slot.to_le_bytes()),
+                    "write Linux64 hook slot"
+                );
+                machine.set_breakpoints(&[0x200, 0x400, hook.slot]);
+                installed = true;
+                console.host_line(&format!("HOOK abi=5 pc={:#x}", hook.slot))?;
+                continue;
+            }
+            if installed && *pc == hook.slot {
+                let call = match abi::dispatch(&mut machine, hook.slot) {
+                    Ok(call) => call,
+                    Err(error) => break format!("{error:#}"),
+                };
+                if let Some(reason) = console.call(call)? {
+                    break reason;
+                }
+                console.state("running", Some(&machine), None)?;
+                continue;
+            }
+        }
+        break end.to_string();
+    };
     println!("serial_data_completions={}", run.completions);
     let pc = machine.cpu.pc;
     let pc_as_va = pc
@@ -197,6 +338,13 @@ pub fn run(path: &Path, budget: u64) -> Result<()> {
         machine.cpu.state.x[30]
     );
     println!("first_exception={:?}", machine.host.first_exception);
+    if let Some((trap, address, write)) = machine.host.last_native_fault {
+        let registers = machine.cpu.state.x;
+        println!(
+            "last_native_fault: x86_trap={trap} addr={address:#x} write={write}; x8={:#x} x11={:#x} x12={:#x} x16={:#x} x21={:#x}",
+            registers[8], registers[11], registers[12], registers[16], registers[21]
+        );
+    }
     if let Some((trap, address, write)) = machine.host.first_native_fault {
         let mut data = [0; 16];
         let readable = machine.read_virtual(address, &mut data);
@@ -204,5 +352,5 @@ pub fn run(path: &Path, budget: u64) -> Result<()> {
             "first_native_fault: x86_trap={trap} addr={address:#x} write={write}; guest_walk_can_read={readable}"
         );
     }
-    Ok(())
+    console.stop(&machine, &stop)
 }
