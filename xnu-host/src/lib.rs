@@ -5,5 +5,6 @@ mod abi;
 pub mod console;
 mod host;
 pub mod kernel;
+mod rebase;
 mod serial;
 pub mod smoke;

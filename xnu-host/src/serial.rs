@@ -5,7 +5,9 @@ use std::{
 
 use stela_compiler::{
     GuestAddress, Lifter,
-    aarch64::{AddressMode, Decoder, MemoryTransfer, Operation, Register, Width, atomic, simd},
+    aarch64::{
+        AddressMode, Decoder, MemoryTransfer, Operation, Register, Width, atomic, ordered, simd,
+    },
 };
 use stela_engine::machine::{
     Cpu, Host, Machine, NoDevices, RequirementKind, Stop,
@@ -321,6 +323,23 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
         return Ok(completed);
     }
     let (transfer, bytes, regs, count, base, displacement, mode) = match inst.operation {
+        Operation::Ordered(ordered::Operand::Transfer {
+            feature: ordered::Feature::Base,
+            kind: ordered::Kind::Release,
+            bytes,
+            data,
+            base,
+            displacement,
+            extension: ordered::LoadExtension::Zero,
+        }) => (
+            MemoryTransfer::Store,
+            bytes,
+            [Data::Int(data), Data::Int(Register::Zero)],
+            1,
+            base,
+            i64::from(displacement),
+            AddressMode::Offset,
+        ),
         Operation::Memory {
             transfer,
             bytes,
@@ -446,15 +465,18 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
         || (mode != AddressMode::Offset && regs[..count].contains(&Data::Int(base)))
         || (base == Register::Sp && controls.sctlr & (1 << 3) != 0 && !original.is_multiple_of(16))
         || (!store && count == 2 && regs[0] == regs[1])
-        || (count == 2 && bytes == 16 && !address.is_multiple_of(8))
     {
         return Ok(false);
     }
     let size = u64::from(bytes);
-    let split_vector_pair = count == 2 && bytes == 16 && !address.is_multiple_of(16);
+    let split_vector_pair = count == 2 && bytes == 16 && address % 16 == 8;
     let mut physical = [[(0, 0); 2]; 2];
     let shape = Shape {
-        kind: Kind::Plain,
+        kind: if matches!(inst.operation, Operation::Ordered(_)) {
+            Kind::Ordered
+        } else {
+            Kind::Plain
+        },
         bytes: size,
         pair: false,
     };

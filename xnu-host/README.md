@@ -113,27 +113,28 @@ sandbox.
 ## Kernel real
 
 Na VM Linux x86-64, ambos os binários de teste chegaram a `arm_init`.
-O host só instala o hook quando encontra os símbolos Linux64, confirma
-ABI 5 na imagem e chega a `PE_init_platform` após os fixups. As cópias
-testadas de `kernel-k27.macho` e `kc-free.bin` geraram
+O host só instala o hook quando encontra os símbolos Linux64 e confirma
+ABI 5. Para o Mach-O com `__thread_starts`, aplica os rebases no endereço
+de link com as chaves de PAC do guest e instala o hook na entrada de
+`arm_init`, antes que o caminho Linux64 pule os fixups internos. Para o
+KC, o kernel aplica seus fixups e o host instala o hook em
+`PE_init_platform`. As cópias testadas geraram
 `HOOK abi=5 pc=0xfffffff00ab27ca8`, que é um diagnóstico do host, não
 uma mensagem do guest.
 
 A árvore de dispositivos descreve um único núcleo de desempenho
 (`cluster-type = 'P'`), com `reg` igual ao Aff1:Aff0 do MPIDR,
 `compatible = "xnulinux,cpu"`, a frequência do contador e o intervalo
-de `arm-io` que o bootstrap espera. Com orçamento ampliado, ambas as imagens passaram
-da atômica LSE em `lck_grp_reference` e produziram a primeira mensagem
-do guest no log:
+de `arm-io` que o bootstrap espera. `/chosen` informa a base e o tamanho
+da RAM e recebe 256 bytes de entropia de `/dev/urandom`. Com o fallback
+para store-release e pares SIMD desalinhados em RAM normal, ambas as
+imagens passaram pela inicialização do processador:
 
 ```text
 KPRINTF: do_cacheid() - 32 bytes Unknown cache (I:16 D:16 (separate)), 1-way assoc, 16 bytes/line
+KPRINTF: [processor_init] processor 0 belongs to processor set 0 of type 1
 ```
 
-O k27 parou com falha de tradução lendo a VA `0xfffffff35c4d5bd0`
-em `psets_create_for_cluster` (PC `0xfffffff009dfe344`). O KC passou
-do panic de tipo de cluster e imprimiu
-`[processor_init] processor 0 belongs to processor set 0 of type 1`
-antes de parar em um store-release (`stlr`) em VA alta.
+Ambas pararam na chamada Linux64 822 (`RANDOM`), ainda não implementada.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.

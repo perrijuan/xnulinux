@@ -228,6 +228,19 @@ fn ttbr1_simd_store_and_load() {
 }
 
 #[test]
+fn ttbr1_unaligned_simd_pair_round_trips() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    board.cpu.registers.set_raw(Register::CPACR_EL1, 0, 3 << 20);
+    board.cpu.state.x[0] = DATA + 1;
+    board.cpu.state.v[0] = [1, 2];
+    board.cpu.state.v[1] = [3, 4];
+    let run = run_words(&mut board, &[0xad000400, 0xad400c02]);
+    assert_eq!(run.completions, 2);
+    assert_eq!(&board.cpu.state.v[2..4], &[[1, 2], [3, 4]]);
+}
+
+#[test]
 fn linux64_console_write_assert_and_panic() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);
@@ -288,6 +301,21 @@ fn run_words(board: &mut Board, words: &[u32]) -> Execution {
         "{stop:?}"
     );
     run
+}
+
+#[test]
+fn ttbr1_release_store_writes_data() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    board.cpu.state.x[0] = DATA;
+    board.cpu.state.x[1] = 0x1122_3344_5566_7788;
+    let run = run_words(
+        &mut board,
+        &[0xc89ffc01, 0xf9400002, 0x089ffc1f, 0x79400003],
+    );
+    assert_eq!(run.completions, 4);
+    assert_eq!(board.cpu.state.x[2], 0x1122_3344_5566_7788);
+    assert_eq!(board.cpu.state.x[3], 0x7700);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use std::{fs, path::Path, time::Duration};
+use std::{fs, io::Read, path::Path, time::Duration};
 
 use anyhow::{Result, anyhow, ensure};
 use object::{
@@ -21,6 +21,7 @@ use crate::{
     abi,
     console::Console,
     host::{CLOCK, PosixHost, native_target},
+    rebase,
     serial::{End, Execution},
 };
 
@@ -32,12 +33,13 @@ const MSR: u32 = 0xd510_109f;
 const PACIBSP: u32 = 0xd503_237f;
 const ARM_INIT_VA: u64 = 0xffff_fff0_0a73_b064;
 
-struct ConsoleHook {
+struct ConsoleHook<'a> {
     activate_at: u64,
     slot: u64,
+    thread_starts: Option<&'a [u8]>,
 }
 
-fn console_hook(bytes: &[u8], image: &KernelCollection) -> Result<Option<ConsoleHook>> {
+fn console_hook<'a>(bytes: &'a [u8], image: &KernelCollection) -> Result<Option<ConsoleHook<'a>>> {
     let offset = if image.file_type == MH_FILESET {
         let Some(inner) = image.fileset_entry("com.apple.kernel") else {
             return Ok(None);
@@ -53,7 +55,7 @@ fn console_hook(bytes: &[u8], image: &KernelCollection) -> Result<Option<Console
         while let Some(cmd) = cmds.next()? {
             if let Some(symtab) = cmd.symtab()? {
                 let symbols = symtab.symbols::<Header, _>(LittleEndian, bytes)?;
-                let mut found = [None; 3];
+                let mut found = [None; 5];
                 for symbol in symbols.iter().filter(|s| s.n_type() & N_TYPE == N_SECT) {
                     let name = symbol
                         .name(LittleEndian, symbols.strings())
@@ -62,6 +64,8 @@ fn console_hook(bytes: &[u8], image: &KernelCollection) -> Result<Option<Console
                         b"_linux64_abi_version".as_slice(),
                         b"_linux64_hook",
                         b"_PE_init_platform",
+                        b"_arm_init",
+                        b"_linux64_slide",
                     ]
                     .iter()
                     .position(|&wanted| name == wanted)
@@ -72,10 +76,10 @@ fn console_hook(bytes: &[u8], image: &KernelCollection) -> Result<Option<Console
                 return Ok(found);
             }
         }
-        Ok([None; 3])
+        Ok([None; 5])
     })()
     .map_err(|e| anyhow!("read kernel symbols: {e}"))?;
-    let [Some(abi), Some(slot), Some(activate_at)] = parsed else {
+    let [Some(abi), Some(slot), platform_init, arm_init, slide] = parsed else {
         return Ok(None);
     };
     let Some(segment) = image.segment_containing(abi) else {
@@ -89,6 +93,23 @@ fn console_hook(bytes: &[u8], image: &KernelCollection) -> Result<Option<Console
     if bytes.get(start..start + 4) != Some(&5u32.to_le_bytes()) {
         return Ok(None);
     }
+    let thread_starts = if image.file_type == MH_FILESET {
+        None
+    } else {
+        rebase::thread_starts(bytes)?.filter(|starts| !starts.is_empty())
+    };
+    let activate_at = if thread_starts.is_some() {
+        ensure!(
+            slide.is_some(),
+            "threaded Linux64 boot requires _linux64_slide"
+        );
+        arm_init.ok_or_else(|| anyhow!("threaded Linux64 boot requires _arm_init"))?
+    } else {
+        let Some(pc) = platform_init else {
+            return Ok(None);
+        };
+        pc
+    };
     ensure!(
         slot.is_multiple_of(8)
             && activate_at.is_multiple_of(4)
@@ -100,7 +121,11 @@ fn console_hook(bytes: &[u8], image: &KernelCollection) -> Result<Option<Console
                 .is_some_and(|seg| seg.initial_protection & 4 != 0),
         "invalid Linux64 hook symbols"
     );
-    Ok(Some(ConsoleHook { activate_at, slot }))
+    Ok(Some(ConsoleHook {
+        activate_at,
+        slot,
+        thread_starts,
+    }))
 }
 
 fn load_image(
@@ -125,12 +150,19 @@ fn load_image(
     Ok(())
 }
 
-fn boot_device_tree() -> Result<DeviceTree> {
+fn boot_device_tree(seed: [u8; 256]) -> Result<DeviceTree> {
     let mut tree = DeviceTree {
         root: Node::named("device-tree")?,
     };
     tree.ensure_child("/", "chosen")?;
     tree.ensure_child("/chosen", "memory-map")?;
+    tree.set_property("/chosen", "dram-base", RAM_BASE.to_le_bytes().to_vec())?;
+    tree.set_property(
+        "/chosen",
+        "dram-size",
+        (RAM_BYTES as u64).to_le_bytes().to_vec(),
+    )?;
+    tree.set_property("/chosen", "random-seed", seed.to_vec())?;
     tree.ensure_child("/", "cpus")?;
     tree.ensure_child("/cpus", "cpu0")?;
     let cpu = tree.node_mut("/cpus/cpu0").unwrap();
@@ -155,7 +187,7 @@ fn boot_device_tree() -> Result<DeviceTree> {
 #[cfg(test)]
 #[test]
 fn boot_adt_describes_one_linux64_performance_core() {
-    let tree = DeviceTree::parse(&boot_device_tree().unwrap().serialize()).unwrap();
+    let tree = DeviceTree::parse(&boot_device_tree([0; 256]).unwrap().serialize()).unwrap();
     let cpus = tree.node("/cpus").unwrap();
     assert_eq!(cpus.children.len(), 1);
     let cpu = cpus.child("cpu0").unwrap();
@@ -173,11 +205,30 @@ fn boot_adt_describes_one_linux64_performance_core() {
     assert!(cpu.property("device_type").is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn boot_adt_passes_dram_and_seed() {
+    let seed = std::array::from_fn(|i| i as u8);
+    let tree = DeviceTree::parse(&boot_device_tree(seed).unwrap().serialize()).unwrap();
+    let chosen = tree.node("/chosen").unwrap();
+    assert_eq!(
+        chosen.property("dram-base").unwrap().as_u64(),
+        Some(RAM_BASE)
+    );
+    assert_eq!(
+        chosen.property("dram-size").unwrap().as_u64(),
+        Some(RAM_BYTES as u64)
+    );
+    assert_eq!(chosen.property("random-seed").unwrap().value, seed);
+}
+
 fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> Result<(u64, u64)> {
     let args = (load + image.image_bytes()).next_multiple_of(PAGE);
     let adt = args + PAGE;
     let stack = adt + 2 * PAGE;
-    let tree = boot_device_tree()?.serialize();
+    let mut seed = [0; 256];
+    fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    let tree = boot_device_tree(seed)?.serialize();
     let args_bytes = boot_args::encode(&BootArgs {
         revision: boot_args::REVISION,
         version: boot_args::VERSION,
@@ -292,6 +343,9 @@ pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -
         })?;
         if let (End::Engine(Stop::Breakpoint(pc)), Some(hook)) = (&end, &hook) {
             if !installed && *pc == hook.activate_at {
+                if let Some(starts) = hook.thread_starts {
+                    rebase::apply(&mut machine, &image, load, starts)?;
+                }
                 let pa = image.physical_address(load, hook.slot)?;
                 let mut previous = [0; 8];
                 ensure!(
