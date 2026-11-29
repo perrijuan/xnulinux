@@ -117,6 +117,7 @@ impl Console {
 
     pub(crate) fn call(&mut self, call: Call) -> Result<Option<String>> {
         match call {
+            Call::Returned => {}
             Call::Kprintf { line, .. } => self.guest("KPRINTF", &line)?,
             Call::ConsoleWrite(bytes) => self.write_bytes(&bytes)?,
             Call::Assert(line) => self.guest("ASSERT", &line)?,

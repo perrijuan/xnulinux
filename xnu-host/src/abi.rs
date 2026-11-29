@@ -1,7 +1,14 @@
+use std::{fs::File, io::Read};
+
 use anyhow::{Context, Result, bail, ensure};
+use stela_engine::machine::{
+    Host,
+    mmu::{self, Access, MemoryType, Outcome, alignment::MemoryCheck},
+};
 
 use crate::serial::Board;
 
+const RANDOM: u64 = 822;
 const HALT: u64 = 992;
 const CONSOLE_WRITE: u64 = 996;
 const ASSERT: u64 = 997;
@@ -13,6 +20,7 @@ const PAGE: u64 = 4096;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Call {
+    Returned,
     Kprintf { line: Vec<u8>, return_pc: u64 },
     ConsoleWrite(Vec<u8>),
     Assert(Vec<u8>),
@@ -36,6 +44,25 @@ pub(crate) fn dispatch(board: &mut Board, hook: u64) -> Result<Call> {
         "hook entry without a plain BLR caller"
     );
     match id {
+        RANDOM => {
+            if arg != 0 && arg2 != 0 {
+                let count = usize::try_from(arg2)?;
+                ensure!(count <= MAX_WRITE, "RANDOM exceeds {MAX_WRITE} bytes");
+                let spans = writable_spans(board, arg, count)?;
+                let mut bytes = vec![0; count];
+                File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                let mut offset = 0;
+                for (pa, len) in spans {
+                    ensure!(
+                        board.host.write_ram(pa, &bytes[offset..offset + len]),
+                        "RANDOM write outside RAM"
+                    );
+                    offset += len;
+                }
+            }
+            resume(board, lr);
+            Ok(Call::Returned)
+        }
         KPRINTF => {
             let line = read_line(board, arg)?;
             resume(board, lr);
@@ -85,6 +112,40 @@ fn resume(board: &mut Board, lr: u64) {
     board.cpu.state.x[0] = 0;
     board.cpu.pc = lr;
     board.cpu.pstate.btype = 0;
+}
+
+fn writable_spans(board: &mut Board, mut va: u64, mut left: usize) -> Result<Vec<(u64, usize)>> {
+    let controls = board.cpu.controls(board.cpu.regime());
+    let requester = board.cpu.requester();
+    let mut spans = Vec::new();
+    while left != 0 {
+        let len = left.min((PAGE - va % PAGE) as usize);
+        let outcome = mmu::translate_checked_part(
+            &controls,
+            va,
+            Access::Write,
+            requester,
+            MemoryCheck::aligned(),
+            &mut board.host,
+        );
+        let Outcome::Mapped(t) = outcome else {
+            bail!("unwritable guest buffer at {va:#x}: {outcome:?}");
+        };
+        ensure!(
+            t.memory == MemoryType::Normal
+                && t.attributes != mmu::attributes::TAGGED
+                && board.host.contains(t.physical, len),
+            "guest buffer at {va:#x} is not normal RAM"
+        );
+        spans.push((t.physical, len));
+        left -= len;
+        if left != 0 {
+            va = va
+                .checked_add(len as u64)
+                .context("guest buffer crosses the address limit")?;
+        }
+    }
+    Ok(spans)
 }
 
 fn read_bytes(board: &mut Board, mut va: u64, mut out: &mut [u8]) -> Result<()> {

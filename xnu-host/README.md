@@ -127,7 +127,7 @@ A árvore de dispositivos descreve um único núcleo de desempenho
 `compatible = "xnulinux,cpu"`, a frequência do contador e o intervalo
 de `arm-io` que o bootstrap espera. `/chosen` informa a base e o tamanho
 da RAM e recebe 256 bytes de entropia de `/dev/urandom`. Com o fallback
-para store-release e pares SIMD desalinhados em RAM normal, ambas as
+para store-release, pares SIMD desalinhados e loads literais em RAM normal, ambas as
 imagens passaram pela inicialização do processador:
 
 ```text
@@ -135,6 +135,8 @@ KPRINTF: do_cacheid() - 32 bytes Unknown cache (I:16 D:16 (separate)), 1-way ass
 KPRINTF: [processor_init] processor 0 belongs to processor set 0 of type 1
 ```
 
-Ambas pararam na chamada Linux64 822 (`RANDOM`), ainda não implementada.
+O host atende à chamada Linux64 822 (`RANDOM`) com `/dev/urandom`,
+limitando a escrita a RAM gravável do guest. Ambas as imagens avançaram
+até a chamada 210 (`KERNEL_TABLES`), ainda não implementada.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.

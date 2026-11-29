@@ -6,7 +6,8 @@ use std::{
 use stela_compiler::{
     GuestAddress, Lifter,
     aarch64::{
-        AddressMode, Decoder, MemoryTransfer, Operation, Register, Width, atomic, ordered, simd,
+        AddressMode, Decoder, MemoryTransfer, Operation, Register, Width, atomic, literal, ordered,
+        simd,
     },
 };
 use stela_engine::machine::{
@@ -323,6 +324,31 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
         return Ok(completed);
     }
     let (transfer, bytes, regs, count, base, displacement, mode) = match inst.operation {
+        Operation::Literal(op) => {
+            let (transfer, bytes, data) = match op.transfer {
+                literal::Transfer::Integer {
+                    destination,
+                    width,
+                    signed,
+                } => (
+                    MemoryTransfer::Load { signed, width },
+                    if signed || width == Width::W32 { 4 } else { 8 },
+                    Data::Int(destination),
+                ),
+                literal::Transfer::Simd { destination, bytes } => {
+                    (vector_transfer(true), bytes, Data::Vector(destination))
+                }
+            };
+            (
+                transfer,
+                bytes,
+                [data, Data::Int(Register::Zero)],
+                1,
+                Register::Zero,
+                op.address.0 as i64,
+                AddressMode::Offset,
+            )
+        }
         Operation::Ordered(ordered::Operand::Transfer {
             feature: ordered::Feature::Base,
             kind: ordered::Kind::Release,

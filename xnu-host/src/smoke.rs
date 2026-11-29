@@ -228,6 +228,22 @@ fn ttbr1_simd_store_and_load() {
 }
 
 #[test]
+fn ttbr1_load_literals_from_guest_text() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    board.cpu.registers.set_raw(Register::CPACR_EL1, 0, 3 << 20);
+    let literal = 0x1234_5678_9abc_def0_1122_3344_8877_6655u128;
+    assert!(board.host.write_ram(CODE_PA + 0x40, &literal.to_le_bytes()));
+    let run = run_words(&mut board, &[0x9c000200, 0x980001e1]);
+    assert_eq!(run.completions, 2);
+    assert_eq!(
+        board.cpu.state.v[0],
+        [literal as u64, (literal >> 64) as u64]
+    );
+    assert_eq!(board.cpu.state.x[1], 0xffff_ffff_8877_6655);
+}
+
+#[test]
 fn ttbr1_unaligned_simd_pair_round_trips() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);
@@ -238,6 +254,36 @@ fn ttbr1_unaligned_simd_pair_round_trips() {
     let run = run_words(&mut board, &[0xad000400, 0xad400c02]);
     assert_eq!(run.completions, 2);
     assert_eq!(&board.cpu.state.v[2..4], &[[1, 2], [3, 4]]);
+}
+
+#[test]
+fn linux64_random_writes_only_to_writable_guest_ram() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    assert!(board.host.write_ram(
+        RAM + 0x2000 + 8 * (((DATA + 0x1000) >> 12) & 511),
+        &(NEXT_DATA_PA | AF | XN | 3).to_le_bytes(),
+    ));
+    let request = |board: &mut Board, address, count| {
+        board.cpu.pc = KPRINTF_RETURN - 4;
+        board.cpu.state.x[..3].copy_from_slice(&[822, address, count]);
+        let stop = Execution::new(board.statistics.blocks + 100).until_stop(board);
+        assert!(matches!(stop, End::Engine(Stop::Breakpoint(HOOK))));
+        dispatch(board, HOOK)
+    };
+    assert_eq!(
+        request(&mut board, DATA + 0xff0, 32).unwrap(),
+        Call::Returned
+    );
+    assert_eq!(board.cpu.pc, KPRINTF_RETURN);
+    assert_eq!(board.cpu.state.x[0], 0);
+    let mut bytes = [0; 32];
+    assert!(board.read_physical(DATA_PA + 0xff0, &mut bytes[..16]));
+    assert!(board.read_physical(NEXT_DATA_PA, &mut bytes[16..]));
+    assert_ne!(bytes[..16], [0; 16]);
+    assert_ne!(bytes[16..], [0; 16]);
+    let error = request(&mut board, VA, 32).unwrap_err();
+    assert!(error.to_string().contains("unwritable guest buffer"));
 }
 
 #[test]
