@@ -272,6 +272,42 @@ fn ttbr1_split_load_and_non_temporal_store() {
 }
 
 #[test]
+fn indexed_pairs_and_singles_write_back_in_both_address_halves() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    let root = RAM + 0x9000;
+    for (slot, desc) in [
+        (root, (root + 0x1000) | 3),
+        (root + 0x1000, (root + 0x2000) | 3),
+        (root + 0x2008, DATA_PA | AF | XN | 3),
+    ] {
+        assert!(board.host.write_ram(slot, &desc.to_le_bytes()));
+    }
+    board.cpu.registers.set_raw(Register::TTBR0_EL1, 0, root);
+    for base in [DATA, 0x1000] {
+        board.cpu.state.x[1] = base;
+        board.cpu.state.x[2] = base + 32;
+        board.cpu.state.x[3] = 0x1234;
+        board.cpu.state.x[4] = 0x5678;
+        board.cpu.state.x[5..8].fill(0);
+        let run = run_words(
+            &mut board,
+            &[
+                0xa8811023, // stp x3, x4, [x1], #16
+                0xa9ff1825, // ldp x5, x6, [x1, #-16]!
+                0xf81f8c43, // str x3, [x2, #-8]!
+                0xf8408447, // ldr x7, [x2], #8
+            ],
+        );
+        assert_eq!(run.completions, 4);
+        assert_eq!(
+            board.cpu.state.x[1..8],
+            [base, base + 32, 0x1234, 0x5678, 0x1234, 0x5678, 0x1234]
+        );
+    }
+}
+
+#[test]
 fn ttbr1_simd_store_and_load() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);

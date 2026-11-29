@@ -125,7 +125,9 @@ considera nativa, portanto apenas registrar `translation_helper` não
 redireciona esse acesso. Após um #PF x86 e a parada correspondente do
 engine no PC recuperado, o supervisor valida e completa a instrução
 de dados em série: usa o walker MMU do Stela, confere permissões e escreve
-ou lê o mesmo backing físico via `Host`. O caminho não guarda cache de
+ou lê o mesmo backing físico via `Host`. Isso vale também para acessos
+do kernel a endereços baixos via TTBR0, por exemplo ao preparar a pilha
+de um processo. O caminho não guarda cache de
 tradução de dados; cada completação usa as tabelas e controles atuais.
 
 Isso cobre loads/stores inteiros comuns, loads/stores SIMD com offset

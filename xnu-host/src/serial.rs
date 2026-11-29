@@ -19,7 +19,7 @@ use stela_engine::machine::{
     },
 };
 
-use crate::host::{CLOCK, PosixHost, UPPER};
+use crate::host::{CLOCK, PosixHost};
 
 pub(crate) type Board = Machine<PosixHost, NoDevices>;
 const PAGE: u64 = 4096;
@@ -109,7 +109,6 @@ impl Execution {
             let (fault, write) = match (&stop, board.host.last_native_fault) {
                 (Stop::Unsupported(req), Some((14, address, write)))
                     if req.pc == board.cpu.pc
-                        && address >= UPPER
                         && matches!(
                             &req.kind,
                             RequirementKind::Native(
