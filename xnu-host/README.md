@@ -154,5 +154,8 @@ O próprio guest mantém `vint` e entrega o timer ao retornar; nesse
 caminho Linux64 não se injeta IRQ nem se executa WFI. O serviço 812
 (`WALLCLOCK`) escreve segundos e nanossegundos UTC, separado do
 contador monotônico do guest.
+
+Tal como `xnu.ko`, o host passa `-noprogress`: sem framebuffer,
+o desenho da barra de progresso na inicialização do IOKit não se aplica.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.

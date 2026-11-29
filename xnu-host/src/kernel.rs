@@ -242,7 +242,7 @@ fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> 
         machine_type: 0,
         device_tree: image.vm_base + (adt - load),
         device_tree_length: tree.len().try_into()?,
-        command_line: "-v".into(),
+        command_line: "-v -noprogress".into(),
         boot_flags: 0,
         mem_size_actual: RAM_BYTES as u64,
     })?;
@@ -252,6 +252,33 @@ fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> 
     );
     ensure!(host.contains(stack, 0), "stack exceeds RAM");
     Ok((args, stack))
+}
+
+#[cfg(test)]
+#[test]
+fn boot_arguments_disable_progress_for_headless_video() -> Result<()> {
+    let image = KernelCollection {
+        file_type: object::macho::MH_EXECUTE,
+        cpu_subtype: 0,
+        uuid: None,
+        segments: Vec::new(),
+        fileset_entries: Vec::new(),
+        thread: None,
+        vm_base: RAM_BASE,
+        vm_end: RAM_BASE + PAGE,
+    };
+    let mut host = PosixHost::new(RAM_BASE, 8 * PAGE as usize)?;
+    let (address, _) = boot_arguments(&mut host, &image, RAM_BASE)?;
+    let mut bytes = [0; boot_args::BYTES];
+    assert!(host.read_ram(address, &mut bytes));
+    let args = boot_args::decode(&bytes)?;
+    assert!(
+        args.command_line
+            .split_ascii_whitespace()
+            .any(|arg| arg == "-noprogress")
+    );
+    assert_eq!(args.video, Video::default());
+    Ok(())
 }
 
 fn known_pcs(image: &KernelCollection, bytes: &[u8], load: u64, wanted: u32) -> Vec<(u64, u64)> {
