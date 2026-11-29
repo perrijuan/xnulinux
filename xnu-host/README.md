@@ -97,13 +97,18 @@ tradução de dados; cada completação usa as tabelas e controles atuais.
 Isso cobre loads/stores inteiros comuns e pares, inclusive
 `ldnp`/`stnp`, e loads/stores SIMD de registradores, em EL1 e
 em RAM normal. Um acesso que cruza uma página valida as traduções antes
-de copiar. Não é um host MMU geral:
-o bootstrap baixo usa o mapeamento físico identidade, não há suporte
-geral para VAs baixas não identidade, atômicas, aritmética SIMD via
-fallback, MTE, MMIO, SMP nem coerência de código automodificável.
-Uma recusa não é convertida em
-exceção ARM recuperável pelo supervisor. Use apenas código confiável:
-este protótipo não é um sandbox.
+de copiar. O fallback também cobre as atômicas LSE em uma página de
+RAM, incluindo CAS/CASP, com execução serial em um único PE. O CASP de
+dois registradores de 64 bits exige CMPXCHG16B no host; o JIT só habilita
+essa instrução quando detecta suporte. Os loads e stores exclusivos usam
+o próprio monitor do Stela, inclusive para pares e `clrex`.
+
+Não é um host MMU geral: o bootstrap baixo usa o mapeamento físico
+identidade. Não há suporte geral para VAs baixas não identidade,
+aritmética SIMD via fallback, MTE, MMIO, SMP nem coerência de código
+automodificável. Uma recusa não é convertida em exceção ARM recuperável
+pelo supervisor. Use apenas código confiável: este protótipo não é um
+sandbox.
 
 ## Kernel real
 
@@ -116,12 +121,16 @@ uma mensagem do guest.
 
 A árvore de dispositivos mínima agora descreve a CPU em execução,
 a frequência do contador e o intervalo de `arm-io` que o bootstrap
-espera. Com limites de 4.000.000 unidades e 70 s, ambos passaram da
-configuração inicial do timer e pararam na atômica LSE
-`ldadd w8, w8, [x1]` (`0xb8280028`, PC `0xfffffff009de205c`), em
-`lck_grp_reference`. O k27 aposentou 4.919.102 instruções (709.333
-blocos) e o KC aposentou 8.446.286 (1.800.259 blocos). Ainda não houve
-mensagens de console do guest. O antigo PC do orçamento do k27,
-`0xfffffff00a73b140`, testava um bit de um fixup encadeado, não uma
-espera por dispositivo. Esta versão não foi testada no WSL nem mede
-desempenho contra QEMU.
+espera. Com `--blocks 5000000 --seconds 90`, ambas as imagens passaram
+da atômica LSE em `lck_grp_reference` e produziram a primeira mensagem
+do guest no log:
+
+```text
+KPRINTF: do_cacheid() - 32 bytes Unknown cache (I:16 D:16 (separate)), 1-way assoc, 16 bytes/line
+```
+
+O k27 parou com falha de tradução lendo a VA `0xfffffff35c4d5bd0`
+em `psets_create_for_cluster` (PC `0xfffffff009dfe344`). O KC emitiu
+`PANIC: Unexpected cluster type 0 @processor.c:1998` e parou no hostcall.
+Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
+nem mede desempenho contra QEMU.

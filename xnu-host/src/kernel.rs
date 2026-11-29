@@ -6,7 +6,6 @@ use object::{
     macho::{MH_FILESET, MachHeader64, N_SECT, N_TYPE},
     read::macho::{MachHeader, Nlist},
 };
-use stela_compiler::TargetCpu;
 use stela_contracts::{Chip, identity::Identity};
 use stela_engine::machine::{
     Cpu, CpuProfile, Host, Machine, NoDevices, Stop, cpu::HCR_API, exception::Pstate,
@@ -21,7 +20,7 @@ use stela_loader::{
 use crate::{
     abi,
     console::Console,
-    host::{CLOCK, PosixHost},
+    host::{CLOCK, PosixHost, native_target},
     serial::{End, Execution},
 };
 
@@ -231,7 +230,7 @@ pub fn run(path: &Path, budget: u64, timeout: Duration, console: &mut Console) -
             caches: None,
         }],
     };
-    let mut machine = Machine::new(cpu, host, NoDevices, profile, TargetCpu::Baseline);
+    let mut machine = Machine::new(cpu, host, NoDevices, profile, native_target());
     let mut trace = known_pcs(&image, &bytes, load, MSR)
         .into_iter()
         .filter(|(_, va)| va.abs_diff(entry_va) < 0x1_0000)

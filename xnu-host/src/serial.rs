@@ -5,7 +5,7 @@ use std::{
 
 use stela_compiler::{
     GuestAddress, Lifter,
-    aarch64::{AddressMode, Decoder, MemoryTransfer, Operation, Register, Width, simd},
+    aarch64::{AddressMode, Decoder, MemoryTransfer, Operation, Register, Width, atomic, simd},
 };
 use stela_engine::machine::{
     Cpu, Host, Machine, NoDevices, RequirementKind, Stop,
@@ -169,7 +169,133 @@ fn vector_transfer(load: bool) -> MemoryTransfer {
     }
 }
 
-fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Result<bool, (u64, Outcome)> {
+type Completion = Result<bool, (u64, Outcome)>;
+
+fn serial_address(
+    board: &mut Board,
+    base: Register,
+    fault: u64,
+    access: Access,
+    shape: Shape,
+) -> Result<Option<u64>, (u64, Outcome)> {
+    let address = read(&board.cpu, base);
+    let controls = board.cpu.controls(board.cpu.regime());
+    if address != fault
+        || (base == Register::Sp && controls.sctlr & (1 << 3) != 0 && !address.is_multiple_of(16))
+    {
+        return Ok(None);
+    }
+    let requester = board.cpu.requester();
+    let physical = match mmu::translate_checked(
+        &controls,
+        address,
+        access,
+        requester,
+        shape,
+        &mut board.host,
+    ) {
+        Outcome::Mapped(t)
+            if t.memory == MemoryType::Normal && t.attributes != mmu::attributes::TAGGED =>
+        {
+            t.physical
+        }
+        Outcome::Mapped(_) => return Ok(None),
+        outcome => return Err((address, outcome)),
+    };
+    if shape.bytes > PAGE - address % PAGE || !board.host.contains(physical, shape.bytes as usize) {
+        return Ok(None);
+    }
+    Ok(Some(physical))
+}
+
+fn read_elements(cpu: &Cpu, registers: &[Register], bytes: usize) -> u128 {
+    let mut raw = [0; 16];
+    for (part, &reg) in raw.chunks_exact_mut(bytes).zip(registers) {
+        part.copy_from_slice(&read(cpu, reg).to_le_bytes()[..bytes]);
+    }
+    u128::from_le_bytes(raw)
+}
+
+fn write_elements(cpu: &mut Cpu, registers: &[Register], bytes: usize, value: u128) {
+    for (part, &reg) in value.to_le_bytes().chunks_exact(bytes).zip(registers) {
+        let mut raw = [0; 8];
+        raw[..bytes].copy_from_slice(part);
+        write(cpu, reg, u64::from_le_bytes(raw));
+    }
+}
+
+fn rmw(op: atomic::Rmw, old: u128, source: u128, bytes: usize) -> u128 {
+    use atomic::Rmw::*;
+    let shift = 128 - 8 * bytes;
+    let signed = |value: u128| (value << shift) as i128;
+    match op {
+        Add => old.wrapping_add(source),
+        Clear => old & !source,
+        Xor => old ^ source,
+        Set => old | source,
+        SignedMax if signed(old) >= signed(source) => old,
+        SignedMin if signed(old) <= signed(source) => old,
+        UnsignedMax => old.max(source),
+        UnsignedMin => old.min(source),
+        SignedMax | SignedMin | Swap => source,
+    }
+}
+
+fn complete_atomic(board: &mut Board, fault: u64, op: atomic::Operand) -> Completion {
+    let (compare, source, rmw_op, count) = match op.kind {
+        atomic::Kind::ReadModifyWrite {
+            operation,
+            source,
+            destination,
+        } => (
+            [destination, Register::Zero],
+            [source, Register::Zero],
+            Some(operation),
+            1,
+        ),
+        atomic::Kind::CompareExchange { compare, source } => {
+            ([compare, Register::Zero], [source, Register::Zero], None, 1)
+        }
+        atomic::Kind::CompareExchangePair { compare, source } => (compare, source, None, 2),
+    };
+    let size = usize::from(op.bytes);
+    let bytes = size / count;
+    let shape = Shape {
+        kind: Kind::Atomic,
+        bytes: size as u64,
+        pair: false,
+    };
+    let Some(physical) = serial_address(board, op.base, fault, Access::Write, shape)? else {
+        return Ok(false);
+    };
+    let compare = &compare[..count];
+    let source = read_elements(&board.cpu, &source[..count], bytes);
+    let mut old = [0; 16];
+    assert!(board.host.read_ram(physical, &mut old[..size]));
+    let old = u128::from_le_bytes(old);
+    let stored = if let Some(op) = rmw_op {
+        Some(rmw(op, old, source, bytes))
+    } else {
+        (old == read_elements(&board.cpu, compare, bytes)).then_some(source)
+    };
+    if let Some(stored) = stored {
+        assert!(
+            board
+                .host
+                .write_ram(physical, &stored.to_le_bytes()[..size])
+        );
+    }
+    write_elements(&mut board.cpu, compare, bytes, old);
+    Ok(true)
+}
+
+fn retire_data(cpu: &mut Cpu) {
+    cpu.pc = cpu.pc.wrapping_add(4);
+    cpu.pstate.btype = 0;
+    cpu.retired += 1;
+}
+
+fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
     let pc = board.cpu.pc;
     let controls = board.cpu.controls(board.cpu.regime());
     if board.cpu.pstate.el != 1
@@ -187,6 +313,13 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Result<bool, (
     let Ok(inst) = Decoder.lift(GuestAddress(pc), u32::from_le_bytes(word)) else {
         return Ok(false);
     };
+    if let Operation::Atomic(op) = inst.operation {
+        let completed = complete_atomic(board, fault, op)?;
+        if completed {
+            retire_data(&mut board.cpu);
+        }
+        return Ok(completed);
+    }
     let (transfer, bytes, regs, count, base, displacement, mode) = match inst.operation {
         Operation::Memory {
             transfer,
@@ -433,8 +566,6 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Result<bool, (
     if mode != AddressMode::Offset {
         write(&mut board.cpu, base, updated);
     }
-    board.cpu.pc = pc.wrapping_add(4);
-    board.cpu.pstate.btype = 0;
-    board.cpu.retired += 1;
+    retire_data(&mut board.cpu);
     Ok(true)
 }

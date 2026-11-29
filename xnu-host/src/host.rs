@@ -1,7 +1,7 @@
 use std::{io, ptr, slice, time::Instant};
 
 use anyhow::Result;
-use stela_compiler::{GuestState, x86_64::pinned};
+use stela_compiler::{GuestState, TargetCpu, x86_64::pinned};
 use stela_engine::{
     execution::reference::NativeRunner,
     machine::{Event, FaultCause, Host, InstallError, NativeCode, NativeExit, Regime},
@@ -9,6 +9,14 @@ use stela_engine::{
 
 pub(crate) const CLOCK: u64 = 24_000_000;
 const MAX_CODE_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn native_target() -> TargetCpu {
+    if TargetCpu::detect().supports(TargetCpu::Cx16) {
+        TargetCpu::Baseline.with_cx16()
+    } else {
+        TargetCpu::Baseline
+    }
+}
 
 struct Mapping {
     base: *mut u8,

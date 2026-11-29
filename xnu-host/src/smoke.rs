@@ -1,4 +1,3 @@
-use stela_compiler::TargetCpu;
 use stela_contracts::{Chip, identity::Identity};
 use stela_engine::machine::{
     Cpu, CpuProfile, Host, Machine, NoDevices, Stop, exception::Pstate, system::Register,
@@ -7,7 +6,7 @@ use stela_engine::machine::{
 use crate::{
     abi::{Call, dispatch},
     console::Console,
-    host::{CLOCK, PosixHost},
+    host::{CLOCK, PosixHost, native_target},
     serial::{Board, End, Execution},
 };
 
@@ -87,7 +86,7 @@ fn fixture(readonly: bool) -> Board {
             caches: None,
         }],
     };
-    let mut board = Machine::new(cpu, host, NoDevices, profile, TargetCpu::Baseline);
+    let mut board = Machine::new(cpu, host, NoDevices, profile, native_target());
     board.set_breakpoints(&[HOOK, VBAR + 0x200]);
     board
 }
@@ -273,4 +272,109 @@ fn linux64_console_write_assert_and_panic() {
     let log = std::fs::read_to_string(path).unwrap();
     assert!(log.contains("CONSOLE_WRITE: boot complete\nASSERT: boot.c:17: valid\nCONSOLE_WRITE: partial\nPANIC: panic text\nSTOP "));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+fn run_words(board: &mut Board, words: &[u32]) -> Execution {
+    let code: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert!(board.host.write_ram(CODE_PA, &code));
+    board.cpu.pc = VA;
+    let stop_pc = VA + code.len() as u64;
+    board.set_breakpoints(&[stop_pc]);
+    let mut run = Execution::new(board.statistics.blocks + 100);
+    let stop = run.until_stop(board);
+    assert!(
+        matches!(stop, End::Engine(Stop::Breakpoint(pc)) if pc == stop_pc),
+        "{stop:?}"
+    );
+    run
+}
+
+#[test]
+fn ttbr1_lse_rmw_returns_old_values() {
+    let _ram = TEST_RAM.lock().unwrap();
+    for (word, old, source, expected) in [
+        (0xb8e3_0044, 0xffff_ffff, 2, 1),           // ldaddal
+        (0x3823_1044, 0x1234, 0x10, 0x1224),        // ldclrb
+        (0x7823_2044, 0x1ffff, 0xff, 0x1ff00),      // ldeorh
+        (0xf863_3044, 1, 4, 5),                     // ldsetl
+        (0xb8a3_4044, 0xffff_ffff, 1, 1),           // ldsmaxa
+        (0xb823_5044, 1, 0xffff_ffff, 0xffff_ffff), // ldsmin
+        (0xb823_6044, 0xffff_ffff, 1, 0xffff_ffff), // ldumax
+        (0xb823_7044, 0xffff_ffff, 1, 1),           // ldumin
+        (0xf8e3_8044, 5, 6, 6),                     // swpal
+    ] {
+        let mut board = fixture(false);
+        assert!(board.host.write_ram(DATA_PA, &u64::to_le_bytes(old)));
+        board.cpu.state.x[3] = source;
+        assert_eq!(run_words(&mut board, &[word]).completions, 1);
+        assert_eq!(cell(&mut board), expected);
+        let bits = 8 * (1 << (word >> 30));
+        assert_eq!(board.cpu.state.x[4], old & (u64::MAX >> (64 - bits)));
+    }
+}
+
+#[test]
+fn ttbr1_cas_and_casp_compare_the_entire_operand() {
+    let _ram = TEST_RAM.lock().unwrap();
+    for (word, element_bytes) in [(0x88e4_fc43, 4), (0x0824_7c46, 4), (0x4864_fc46, 8)] {
+        if element_bytes == 8 && !native_target().supports(stela_compiler::TargetCpu::Cx16) {
+            continue;
+        }
+        let pair = word != 0x88e4_fc43;
+        for equal in [true, false] {
+            let mut board = fixture(false);
+            let old = [11u64, 22];
+            let new = [33u64, 44];
+            let pack = |values: [u64; 2]| {
+                values
+                    .into_iter()
+                    .take(if pair { 2 } else { 1 })
+                    .flat_map(|v| v.to_le_bytes().into_iter().take(element_bytes))
+                    .collect::<Vec<_>>()
+            };
+            assert!(board.host.write_ram(DATA_PA, &pack(old)));
+            board.cpu.state.x[4] = if !pair && !equal { 1 } else { old[0] };
+            board.cpu.state.x[5] = if equal { old[1] } else { 1 };
+            board.cpu.state.x[3] = new[0];
+            board.cpu.state.x[6..=7].copy_from_slice(&new);
+            assert_eq!(run_words(&mut board, &[word]).completions, 1);
+            let mut data = pack(old);
+            assert!(board.host.read_ram(DATA_PA, &mut data));
+            assert_eq!(data, pack(if equal { new } else { old }));
+            assert_eq!(board.cpu.state.x[4], old[0]);
+            if pair {
+                assert_eq!(board.cpu.state.x[5], old[1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn ttbr1_exclusive_pairs_and_clear_share_the_monitor() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let mut board = fixture(false);
+    board.cpu.state.x[3] = 77;
+    board.cpu.state.x[6] = 90;
+    board.cpu.state.x[7] = 91;
+    let run = run_words(
+        &mut board,
+        &[
+            0x885f_fc44, // ldaxr w4, [x2]
+            0x8805_fc43, // stlxr w5, w3, [x2]
+            0xc87f_1444, // ldxp x4, x5, [x2]
+            0xd503_3f5f, // clrex
+            0xc828_1c46, // stxp w8, x6, x7, [x2]
+            0xc87f_1444, // ldxp x4, x5, [x2]
+            0xc829_1c46, // stxp w9, x6, x7, [x2]
+        ],
+    );
+    assert_eq!(run.completions, 0);
+    assert_eq!(board.cpu.state.x[4], 77);
+    assert_eq!(board.cpu.state.x[8], 1);
+    assert_eq!(board.cpu.state.x[9], 0);
+    let mut pair = [0; 16];
+    assert!(board.host.read_ram(DATA_PA, &mut pair));
+    assert_eq!(pair[..8], 90u64.to_le_bytes());
+    assert_eq!(pair[8..], 91u64.to_le_bytes());
 }
