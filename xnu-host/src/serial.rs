@@ -6,8 +6,8 @@ use std::{
 use stela_compiler::{
     GuestAddress, Lifter,
     aarch64::{
-        AddressMode, Decoder, MemoryTransfer, Operation, Register, Width, atomic, literal, ordered,
-        simd,
+        AddressMode, Decoder, MemoryTransfer, Operation, Register, Width, atomic, literal,
+        non_temporal, ordered, register_offset::IndexExtend, simd,
     },
 };
 use stela_engine::machine::{
@@ -177,6 +177,16 @@ fn vector_transfer(load: bool) -> MemoryTransfer {
     } else {
         MemoryTransfer::Store
     }
+}
+
+fn indexed_offset(cpu: &Cpu, index: Register, extend: IndexExtend, shift: u8) -> i64 {
+    let index = read(cpu, index);
+    let extended = match extend {
+        IndexExtend::Uxtw => index as u32 as i64,
+        IndexExtend::Sxtw => index as u32 as i32 as i64,
+        IndexExtend::Lsl | IndexExtend::Sxtx => index as i64,
+    };
+    extended.wrapping_shl(u32::from(shift))
 }
 
 type Completion = Result<bool, (u64, Outcome)>;
@@ -538,45 +548,40 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
             i64::from(displacement),
             mode,
         ),
-        Operation::MemoryRegisterOffset(op) => {
-            use stela_compiler::aarch64::register_offset::IndexExtend::*;
-            let index = read(&board.cpu, op.index);
-            let index = match op.extend {
-                Uxtw => index as u32 as i64,
-                Sxtw => index as u32 as i32 as i64,
-                Lsl | Sxtx => index as i64,
-            };
-            (
-                op.transfer,
-                op.bytes,
-                [Data::Int(op.data), Data::Int(Register::Zero)],
-                1,
-                op.base,
-                index.wrapping_shl(u32::from(op.shift)),
-                AddressMode::Offset,
-            )
-        }
+        Operation::MemoryRegisterOffset(op) => (
+            op.transfer,
+            op.bytes,
+            [Data::Int(op.data), Data::Int(Register::Zero)],
+            1,
+            op.base,
+            indexed_offset(&board.cpu, op.index, op.extend, op.shift),
+            AddressMode::Offset,
+        ),
         Operation::MemoryNonTemporal(op) => {
-            use stela_compiler::aarch64::non_temporal;
-            let non_temporal::Data::Integer(regs) = op.data else {
-                return Ok(false);
-            };
-            let transfer = if op.load {
-                MemoryTransfer::Load {
-                    signed: false,
-                    width: if op.bytes == 8 {
-                        Width::X64
+            let (transfer, regs) = match op.data {
+                non_temporal::Data::Integer(regs) => {
+                    let transfer = if op.load {
+                        MemoryTransfer::Load {
+                            signed: false,
+                            width: if op.bytes == 8 {
+                                Width::X64
+                            } else {
+                                Width::W32
+                            },
+                        }
                     } else {
-                        Width::W32
-                    },
+                        MemoryTransfer::Store
+                    };
+                    (transfer, regs.map(Data::Int))
                 }
-            } else {
-                MemoryTransfer::Store
+                non_temporal::Data::Vector(regs) => {
+                    (vector_transfer(op.load), regs.map(Data::Vector))
+                }
             };
             (
                 transfer,
                 op.bytes,
-                regs.map(Data::Int),
+                regs,
                 2,
                 op.base,
                 i64::from(op.displacement),
@@ -598,6 +603,15 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
             base,
             i64::from(displacement),
             mode,
+        ),
+        Operation::Simd(simd::Operand::MemoryRegisterOffset(op)) => (
+            vector_transfer(op.load),
+            op.bytes,
+            [Data::Vector(op.vector), Data::Vector(0)],
+            1,
+            op.base,
+            indexed_offset(&board.cpu, op.index, op.extend, op.shift),
+            AddressMode::Offset,
         ),
         Operation::Simd(simd::Operand::MemoryPair {
             load,

@@ -228,6 +228,80 @@ fn ttbr1_simd_store_and_load() {
 }
 
 #[test]
+fn ttbr1_simd_register_offsets_cover_sizes_and_extensions() {
+    let _ram = TEST_RAM.lock().unwrap();
+    let value = [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00];
+    for (size, q, bytes) in [(0, 0, 1), (1, 0, 2), (2, 0, 4), (3, 0, 8), (0, 1, 16)] {
+        for (option, index, offset) in [
+            (2, 0xaabb_ccdd_0000_0020, 32),
+            (3, 32, 32),
+            (6, 0xaabb_ccdd_ffff_ffe0, -32),
+            (7, (-32i64) as u64, -32),
+        ] {
+            for scaled in [false, true] {
+                let mut board = fixture(false);
+                board.cpu.registers.set_raw(Register::CPACR_EL1, 0, 3 << 20);
+                let offset = offset * if scaled { bytes } else { 1 };
+                board.cpu.state.x[2] = (DATA + 0x800).wrapping_add_signed(-offset);
+                board.cpu.state.x[3] = index;
+                board.cpu.state.v[0] = value;
+                board.cpu.state.v[1] = [u64::MAX; 2];
+                let store =
+                    0x3c23_0840 | size << 30 | q << 23 | option << 13 | u32::from(scaled) << 12;
+                let load = store | 1 << 22 | 1;
+                let run = run_words(&mut board, &[store, load]);
+                assert_eq!(run.completions, 2);
+                let mut expected = [0; 16];
+                expected[..8].copy_from_slice(&value[0].to_le_bytes());
+                expected[8..].copy_from_slice(&value[1].to_le_bytes());
+                expected[bytes as usize..].fill(0);
+                let mut stored = [0; 16];
+                assert!(board.read_physical(DATA_PA + 0x800, &mut stored));
+                assert_eq!(stored, expected);
+                assert_eq!(
+                    board.cpu.state.v[1],
+                    [
+                        u64::from_le_bytes(expected[..8].try_into().unwrap()),
+                        u64::from_le_bytes(expected[8..].try_into().unwrap()),
+                    ]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ttbr1_simd_non_temporal_pairs_round_trip() {
+    let _ram = TEST_RAM.lock().unwrap();
+    for (form, bytes) in [(0x2c00_0000, 4), (0x6c00_0000, 8), (0xac00_0000, 16)] {
+        let mut board = fixture(false);
+        board.cpu.registers.set_raw(Register::CPACR_EL1, 0, 3 << 20);
+        board.cpu.state.v[0] = [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00];
+        board.cpu.state.v[1] = [0xfedc_ba98_7654_3210, 0x0123_4567_89ab_cdef];
+        board.cpu.state.v[2..4].fill([u64::MAX; 2]);
+        let run = run_words(&mut board, &[form | 0x440, form | 0x40_0c42]);
+        assert_eq!(run.completions, 2);
+        let mut stored = [0; 32];
+        assert!(board.read_physical(DATA_PA, &mut stored));
+        for i in 0..2 {
+            let [lo, hi] = board.cpu.state.v[i];
+            let mut expected = [0; 16];
+            expected[..8].copy_from_slice(&lo.to_le_bytes());
+            expected[8..].copy_from_slice(&hi.to_le_bytes());
+            assert_eq!(&stored[i * bytes..(i + 1) * bytes], &expected[..bytes]);
+            expected[bytes..].fill(0);
+            assert_eq!(
+                board.cpu.state.v[i + 2],
+                [
+                    u64::from_le_bytes(expected[..8].try_into().unwrap()),
+                    u64::from_le_bytes(expected[8..].try_into().unwrap()),
+                ]
+            );
+        }
+    }
+}
+
+#[test]
 fn ttbr1_structure_accesses_interleave_lanes_and_update_base() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);
