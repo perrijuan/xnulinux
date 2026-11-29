@@ -4,10 +4,14 @@ use anyhow::Result;
 use stela_compiler::{GuestState, TargetCpu, x86_64::pinned};
 use stela_engine::{
     execution::reference::NativeRunner,
-    machine::{Event, FaultCause, Host, InstallError, NativeCode, NativeExit, Regime},
+    machine::{
+        Event, FaultCause, Host, InstallError, NativeCode, NativeExit, Regime,
+        mmu::{self, Access, Outcome},
+    },
 };
 
 pub(crate) const CLOCK: u64 = 24_000_000;
+pub(crate) const UPPER: u64 = 0xffff_8000_0000_0000;
 const MAX_CODE_BYTES: usize = 8 * 1024 * 1024;
 const CODE_ALIGN: usize = 8;
 const HOST_PAGE_BYTES: usize = 4096;
@@ -106,6 +110,7 @@ pub(crate) struct PosixHost {
     thunk: Mapping,
     runner: NativeRunner,
     clock: Instant,
+    regime: Option<Regime>,
     pub(crate) native_runs: u64,
     pub(crate) exceptions: u64,
     pub(crate) first_exception: Option<Event>,
@@ -125,6 +130,7 @@ impl PosixHost {
             thunk: Mapping::executable(&pinned::entry())?,
             runner: NativeRunner::new(Vec::new())?,
             clock: Instant::now(),
+            regime: None,
             native_runs: 0,
             exceptions: 0,
             first_exception: None,
@@ -154,6 +160,23 @@ impl PosixHost {
             .partition_point(|&(offset, _)| offset <= start);
         let &(_, end) = self.code_extents.get(i.checked_sub(1)?)?;
         (start < end && start + len <= end).then_some(start)
+    }
+
+    fn guest_fault(&mut self, address: u64, write: bool) -> Option<FaultCause> {
+        let regime = self.regime?;
+        if address < UPPER
+            || regime.requester.el != 1
+            || regime.controls.regime != mmu::Regime::El10
+            || regime.controls.sctlr & 1 == 0
+            || regime.controls.stage2
+        {
+            return None;
+        }
+        let access = if write { Access::Write } else { Access::Read };
+        match mmu::translate(&regime.controls, address, access, regime.requester, self) {
+            Outcome::Fault(fault) => Some(FaultCause::Guest(fault)),
+            _ => None,
+        }
     }
 }
 
@@ -228,7 +251,14 @@ impl Host for PosixHost {
                 self.first_native_fault
                     .get_or_insert((fault.trap, fault.address, fault.write));
                 self.last_native_fault = Some((fault.trap, fault.address, fault.write));
-                let cause = fault.check_cause().unwrap_or(FaultCause::NonCanonical);
+                let guest = if fault.trap == 14 {
+                    self.guest_fault(fault.address, fault.write)
+                } else {
+                    None
+                };
+                let cause = guest
+                    .or_else(|| fault.check_cause())
+                    .unwrap_or(FaultCause::NonCanonical);
                 NativeExit::Fault(
                     fault.native(fault.rip.wrapping_sub(code.0 as u64) as usize, cause),
                 )
@@ -236,7 +266,9 @@ impl Host for PosixHost {
         }
     }
 
-    fn set_regime(&mut self, _: &Regime) {}
+    fn set_regime(&mut self, regime: &Regime) {
+        self.regime = Some(*regime);
+    }
 
     fn invalidate_translations(&mut self) {}
     fn counter(&mut self) -> u64 {

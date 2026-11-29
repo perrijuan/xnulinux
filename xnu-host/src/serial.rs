@@ -19,11 +19,10 @@ use stela_engine::machine::{
     },
 };
 
-use crate::host::{CLOCK, PosixHost};
+use crate::host::{CLOCK, PosixHost, UPPER};
 
 pub(crate) type Board = Machine<PosixHost, NoDevices>;
 const PAGE: u64 = 4096;
-const UPPER: u64 = 0xffff_8000_0000_0000;
 
 #[derive(Debug)]
 pub(crate) enum End {

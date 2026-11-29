@@ -11,7 +11,9 @@ declara compatibilidade com o header ABI **3** da árvore xnulinux.
 Abra `wsl -d xnubuild` com Git, Rustup e `build-essential`. A partir da raiz
 do checkout de xnulinux, clone o Stambha como diretório irmão, sem submódulos.
 Se já tiver o clone em `../stambha`, pule o `git clone` e use o mesmo checkout
-do commit indicado. Ajuste o caminho do Mach-O, que não acompanha o código:
+do commit indicado. Use o `kc-free.bin` como alvo principal: ele contém
+os kexts, incluindo CoreCrypto. Ajuste o caminho da imagem, que não
+acompanha o código:
 
 ```sh
 git clone --no-recurse-submodules https://github.com/garvitsurana271/stambha.git ../stambha
@@ -20,7 +22,7 @@ cd xnu-host
 rustup toolchain install 1.99.1 --profile minimal
 cargo +1.99.1 test --locked -j2
 cargo +1.99.1 run --locked -j2 -- --synthetic
-cargo +1.99.1 run --locked -j2 -- ~/re/dc/bin/kernel-k27.macho
+cargo +1.99.1 run --locked --release -j2 -- --blocks 60000000 --seconds 240 ~/re/dc/bin/kc-free.bin
 ```
 
 O Cargo usa as crates de `../../stambha/crates/` sem baixar os submódulos.
@@ -36,7 +38,8 @@ HALT: 0
 
 O teste verifica o valor escrito pela CPU virtual na RAM física, o
 retorno no LR e `x0=0` de KPRINTF. Um segundo teste verifica que a escrita
-em uma página somente leitura para sem alterar a RAM. O hook para no
+em uma página somente leitura dispara um abort ARM sem alterar a RAM e
+só pode prosseguir depois que o guest alterar a permissão. O hook para no
 breakpoint do stub após `blr`: `998` lê a string NUL do guest por páginas
 (máx. 4 KiB); `992` devolve a solicitação de parada/restart ao supervisor.
 Não há HVC nem cast de VA guest para ler argumentos. O protótipo não
@@ -113,8 +116,10 @@ o #PF de cada acesso alto.
 Não é um host MMU geral: o bootstrap baixo usa o mapeamento físico
 identidade. Não há suporte geral para VAs baixas não identidade,
 aritmética SIMD via fallback, MTE, MMIO, SMP nem coerência de código
-automodificável. Uma recusa não é convertida em exceção ARM recuperável
-pelo supervisor. Use apenas código confiável: este protótipo não é um
+automodificável. Falhas de tradução ou permissão encontradas pelo walker
+ao classificar um #PF nativo de dados no TTBR1 em EL1 são entregues ao
+guest como aborts ARM. O fallback continua validando a permissão antes
+de cada escrita. Use apenas código confiável: este protótipo não é um
 sandbox.
 
 ## Kernel real
@@ -174,7 +179,11 @@ Com `/options` e o banco NVRAM em branco em `/chosen`, como no `xnu.ko`,
 o k27 também inicializou o IONVRAM e as threads de rede. O Mach-O
 avulso então parou em `aes_encrypt_key128`, chamado pelo TCP, com
 `g_crypto_funcs` nulo. O KC inclui o CoreCrypto e imprimiu que os
-autotestes passaram; a parada dele foi outra: falta de permissão para
-escrever durante a atualização do resumo dos kexts.
+autotestes passaram. Durante a atualização do resumo dos kexts, o
+`_bzero` gera um abort de permissão de escrita de nível 3 em uma
+página alocada pelo guest. Como no `xnu.ko`, é o XNU que resolve o
+fault e tenta novamente, sem mudar as proteções dos segmentos ou
+forçar a escrita no host. Com isso, o KC passou pela inicialização de
+rede e chegou a `waitForSystemMapper`.
 Nenhuma das imagens concluiu o boot. Esta versão não foi testada no WSL
 nem mede desempenho contra QEMU.

@@ -151,19 +151,40 @@ fn ttbr1_read_write_kprintf_halt() {
 
 #[test]
 fn ttbr1_store_to_readonly_page_is_refused() {
-    use stela_engine::machine::mmu::{FaultKind, Outcome};
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(true);
     let mut run = Execution::new(100);
     let stop = run.until_stop(&mut board);
     assert!(
-        matches!(stop, End::Data { address: DATA, outcome: Outcome::Fault(f) } if f.kind == FaultKind::Permission),
+        matches!(stop, End::Engine(Stop::Breakpoint(pc)) if pc == VBAR + 0x200),
         "{stop:?}, pc={:#x}",
         board.cpu.pc
     );
-    assert_eq!(board.cpu.pc, VA + 8);
+    assert_eq!(board.cpu.read(Register::ELR_EL1), VA + 8);
+    assert_eq!(board.cpu.read(Register::FAR_EL1), DATA);
+    assert_eq!(board.cpu.read(Register::ESR_EL1), 0x9600_004f);
     assert_eq!(run.completions, 1);
     assert_eq!(cell(&mut board), 33);
+
+    let descriptor = RAM + 0x2000 + ((DATA >> 12) & 511) * 8;
+    assert!(
+        board
+            .host
+            .write_ram(descriptor, &(DATA_PA | AF | XN | 3).to_le_bytes())
+    );
+    assert!(
+        board
+            .host
+            .write_ram(CODE_PA + VBAR - VA + 0x200, &0xd69f_03e0u32.to_le_bytes())
+    );
+    board.set_breakpoints(&[VA + 12]);
+    let stop = run.until_stop(&mut board);
+    assert!(
+        matches!(stop, End::Engine(Stop::Breakpoint(pc)) if pc == VA + 12),
+        "{stop:?}"
+    );
+    assert_eq!(run.completions, 2);
+    assert_eq!(cell(&mut board), 34);
 }
 
 #[test]
