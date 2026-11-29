@@ -11,11 +11,18 @@ pub(crate) const CLOCK: u64 = 24_000_000;
 const MAX_CODE_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) fn native_target() -> TargetCpu {
-    if TargetCpu::detect().supports(TargetCpu::Cx16) {
-        TargetCpu::Baseline.with_cx16()
-    } else {
-        TargetCpu::Baseline
+    let host = TargetCpu::detect();
+    let mut target = TargetCpu::Baseline;
+    if host.supports(TargetCpu::Cx16) {
+        target = target.with_cx16();
     }
+    if host.supports(TargetCpu::LineAtomic) {
+        target = target.with_line_atomic();
+    }
+    if host.supports(TargetCpu::AtomicLoad16) {
+        target = target.with_atomic_load16();
+    }
+    target
 }
 
 struct Mapping {

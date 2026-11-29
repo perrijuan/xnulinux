@@ -350,15 +350,22 @@ fn complete(board: &mut Board, fault: u64, failed_write: bool) -> Completion {
             )
         }
         Operation::Ordered(ordered::Operand::Transfer {
-            feature: ordered::Feature::Base,
-            kind: ordered::Kind::Release,
+            feature: ordered::Feature::Base | ordered::Feature::Rcpc,
+            kind,
             bytes,
             data,
             base,
             displacement,
             extension: ordered::LoadExtension::Zero,
         }) => (
-            MemoryTransfer::Store,
+            if kind == ordered::Kind::Release {
+                MemoryTransfer::Store
+            } else {
+                MemoryTransfer::Load {
+                    signed: false,
+                    width: if bytes == 8 { Width::X64 } else { Width::W32 },
+                }
+            },
             bytes,
             [Data::Int(data), Data::Int(Register::Zero)],
             1,

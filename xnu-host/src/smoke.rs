@@ -392,6 +392,21 @@ fn run_words(board: &mut Board, words: &[u32]) -> Execution {
 }
 
 #[test]
+fn ttbr1_acquire_loads_read_data() {
+    let _ram = TEST_RAM.lock().unwrap();
+    if !native_target().supports(stela_compiler::TargetCpu::LineAtomic)
+        && !native_target().supports(stela_compiler::TargetCpu::AtomicLoad16)
+    {
+        return;
+    }
+    let mut board = fixture(false);
+    board.cpu.state.x[8] = DATA;
+    let run = run_words(&mut board, &[0xb8bfc113, 0xc8dffd14]);
+    assert_eq!(run.completions, 2);
+    assert_eq!(&board.cpu.state.x[19..21], &[33, 33]);
+}
+
+#[test]
 fn ttbr1_release_store_writes_data() {
     let _ram = TEST_RAM.lock().unwrap();
     let mut board = fixture(false);
