@@ -32,6 +32,7 @@ const RAM_BASE: u64 = 0x8_0000_0000;
 const RAM_BYTES: usize = 128 * 1024 * 1024;
 const BOOT_MPIDR: u64 = 0x8000_0000;
 const PAGE: u64 = 0x4000;
+const NVRAM_BANK_BYTES: u32 = 0x10000;
 const XNU_ZERO_BLOCK_BYTES: u64 = 64;
 const MSR: u32 = 0xd510_109f;
 const PACIBSP: u32 = 0xd503_237f;
@@ -195,7 +196,20 @@ fn boot_device_tree(seed: [u8; 256]) -> Result<DeviceTree> {
         (RAM_BYTES as u64).to_le_bytes().to_vec(),
     )?;
     tree.set_property("/chosen", "random-seed", seed.to_vec())?;
+    for (property, value) in [
+        ("nvram-bank-size", NVRAM_BANK_BYTES),
+        ("nvram-bank-count", 1),
+        ("nvram-current-bank", 0),
+    ] {
+        tree.set_property("/chosen", property, value.to_le_bytes().to_vec())?;
+    }
+    tree.set_property(
+        "/chosen",
+        "nvram-proxy-data",
+        vec![0; NVRAM_BANK_BYTES as usize],
+    )?;
     tree.ensure_child("/", "defaults")?;
+    tree.ensure_child("/", "options")?;
     tree.ensure_child("/", "cpus")?;
     tree.ensure_child("/cpus", "cpu0")?;
     let cpu = tree.node_mut("/cpus/cpu0").unwrap();
@@ -256,13 +270,31 @@ fn boot_adt_passes_dram_and_seed() {
     assert!(tree.node("/defaults").is_some());
 }
 
+#[cfg(test)]
+#[test]
+fn boot_adt_passes_a_blank_nvram_bank() {
+    let tree = DeviceTree::parse(&boot_device_tree([0; 256]).unwrap().serialize()).unwrap();
+    assert!(tree.node("/options").is_some());
+    let chosen = tree.node("/chosen").unwrap();
+    for (property, value) in [
+        ("nvram-bank-size", NVRAM_BANK_BYTES),
+        ("nvram-bank-count", 1),
+        ("nvram-current-bank", 0),
+    ] {
+        assert_eq!(chosen.property(property).unwrap().as_u32(), Some(value));
+    }
+    let proxy = &chosen.property("nvram-proxy-data").unwrap().value;
+    assert_eq!(proxy.len(), NVRAM_BANK_BYTES as usize);
+    assert!(proxy.iter().all(|byte| *byte == 0));
+}
+
 fn boot_arguments(host: &mut PosixHost, image: &KernelCollection, load: u64) -> Result<(u64, u64)> {
     let args = (load + image.image_bytes()).next_multiple_of(PAGE);
     let adt = args + PAGE;
-    let stack = adt + 2 * PAGE;
     let mut seed = [0; 256];
     fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
     let tree = boot_device_tree(seed)?.serialize();
+    let stack = (adt + tree.len() as u64).next_multiple_of(PAGE) + PAGE;
     let args_bytes = boot_args::encode(&BootArgs {
         revision: boot_args::REVISION,
         version: boot_args::VERSION,
@@ -300,7 +332,7 @@ fn boot_arguments_disable_progress_for_headless_video() -> Result<()> {
         vm_end: RAM_BASE + PAGE,
     };
     let mut host = PosixHost::new(RAM_BASE, 8 * PAGE as usize)?;
-    let (address, _) = boot_arguments(&mut host, &image, RAM_BASE)?;
+    let (address, stack) = boot_arguments(&mut host, &image, RAM_BASE)?;
     let mut bytes = [0; boot_args::BYTES];
     assert!(host.read_ram(address, &mut bytes));
     let args = boot_args::decode(&bytes)?;
@@ -310,6 +342,10 @@ fn boot_arguments_disable_progress_for_headless_video() -> Result<()> {
             .any(|arg| arg == "-noprogress")
     );
     assert_eq!(args.video, Video::default());
+    assert_eq!(
+        stack,
+        (args.device_tree + u64::from(args.device_tree_length)).next_multiple_of(PAGE) + PAGE
+    );
     Ok(())
 }
 
